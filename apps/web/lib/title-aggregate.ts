@@ -95,3 +95,60 @@ export function aggregateStateFromSeasons(seasons: AggregateSeasonInput[]): Titl
   }
   return states.some((state) => state === "airing") ? "tracking" : "complete";
 }
+
+export interface TrackedSeasonSummaryInput {
+  season: {
+    seasonNumber: number;
+    latestAiredEpisode: number;
+    totalEpisodes: number;
+    status: "active" | "completed";
+  };
+  episodes: ReadonlyArray<{
+    episodeCode: string;
+    obtained: boolean;
+  }>;
+}
+
+/** 按季号归并多网盘追踪状态，统一产出已获取集数、已播集数、总集数与活跃标志。 */
+export function summarizeTrackedSeasons(titleStates: readonly TrackedSeasonSummaryInput[]): {
+  seasonCount: number;
+  obtained: number;
+  aired: number;
+  total: number;
+  anyActive: boolean;
+} {
+  const bySeasonNum = new Map<number, TrackedSeasonSummaryInput[]>();
+  for (const state of titleStates) {
+    const list = bySeasonNum.get(state.season.seasonNumber) ?? [];
+    list.push(state);
+    bySeasonNum.set(state.season.seasonNumber, list);
+  }
+  let obtained = 0;
+  let aired = 0;
+  let total = 0;
+  let anyActive = false;
+  for (const seasonStates of bySeasonNum.values()) {
+    const primary = seasonStates.reduce((best, cur) =>
+      cur.season.latestAiredEpisode > best.season.latestAiredEpisode ? cur : best,
+    );
+    const seasonAired = Math.min(primary.season.latestAiredEpisode, primary.season.totalEpisodes);
+    aired += seasonAired;
+    total += primary.season.totalEpisodes;
+    const obtainedCodes = new Set<string>();
+    for (const s of seasonStates) {
+      for (const ep of s.episodes) {
+        if (ep.obtained) obtainedCodes.add(ep.episodeCode);
+      }
+    }
+    const seasonObtained = obtainedCodes.size;
+    obtained += seasonObtained;
+    const allAiredObtained =
+      primary.season.totalEpisodes > 0 &&
+      primary.season.latestAiredEpisode >= primary.season.totalEpisodes &&
+      seasonObtained >= seasonAired;
+    if (!allAiredObtained && seasonStates.some((s) => s.season.status === "active")) {
+      anyActive = true;
+    }
+  }
+  return { seasonCount: bySeasonNum.size, obtained, aired, total, anyActive };
+}

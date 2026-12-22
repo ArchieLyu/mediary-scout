@@ -401,14 +401,21 @@ export async function untrackTitleAction(input: {
   // untracking a series never deletes a movie with the same id, and vice versa.
   mediaKind: "movie" | "tv";
   seasonNumber?: number;
-}): Promise<{ status: "untracked" | "not_found" | "in_flight"; message: string }> {
+  /** 勾选时先将关联的网盘目录/文件移入回收站，成功后再取消追踪。 */
+  deleteDriveFiles?: boolean;
+}): Promise<{
+  status: "untracked" | "not_found" | "in_flight" | "drive_cleanup_failed";
+  message: string;
+}> {
   assertNotDemo();
   const { untrackTrackedTitle } = await import("../lib/workflow-runtime");
+  const deleteDriveFiles = input.deleteDriveFiles === true;
   const result = await untrackTrackedTitle(
     input.tmdbId,
     input.storageId,
     input.mediaKind,
     input.seasonNumber,
+    deleteDriveFiles,
   );
   revalidatePath("/");
   revalidatePath(`/show/${input.tmdbId}`);
@@ -417,6 +424,26 @@ export async function untrackTitleAction(input: {
   }
   if (result.status === "not_found") {
     return { status: "not_found", message: "该剧未在当前网盘追踪。" };
+  }
+  if (result.status === "drive_cleanup_failed") {
+    return {
+      status: "drive_cleanup_failed",
+      message: `网盘文件删除失败，已保留追踪记录：${result.errorMessage || "请检查网盘连接后重试。"}`,
+    };
+  }
+  if (deleteDriveFiles) {
+    const dirs = result.removedDirectories ?? 0;
+    const files = result.removedFiles ?? 0;
+    const parts: string[] = [];
+    if (dirs > 0) parts.push(`${dirs} 个网盘目录`);
+    if (files > 0) parts.push(`${files} 个网盘文件`);
+    if (parts.length > 0) {
+      return {
+        status: "untracked",
+        message: `已取消追踪，并将 ${parts.join("、")}移入回收站。`,
+      };
+    }
+    return { status: "untracked", message: "已取消追踪（未发现关联的网盘文件）。" };
   }
   return { status: "untracked", message: "已取消追踪（网盘文件已保留）。" };
 }

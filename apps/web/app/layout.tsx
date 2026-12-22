@@ -1,11 +1,24 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import { Analytics } from "@vercel/analytics/next";
 import "./globals.css";
 import { isDemoMode } from "../lib/demo-mode";
 
 export const metadata: Metadata = {
-  title: "巡影 · Mediary Scout",
-  description: "自建网盘的媒体获取 agent —— 搜索、转存、验证、追踪补缺。",
+  title: "CineVault",
+  applicationName: "CineVault",
+  description: "私人影音库 —— 发现、收藏、追踪与云端观影。",
+  appleWebApp: {
+    capable: true,
+    title: "CineVault",
+    statusBarStyle: "black-translucent",
+  },
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+  themeColor: "#0d0d0f",
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {

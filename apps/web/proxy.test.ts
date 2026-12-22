@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { proxy } from "./proxy";
+import { config, proxy } from "./proxy";
 import type { NextRequest } from "next/server";
 
 /**
@@ -229,6 +229,24 @@ describe("proxy gate — multi-user mode", () => {
       expect(redirectsToLogin(makeRequest({ path: "/api/update/status" }))).toBe(true);
     } finally {
       delete process.env.MEDIA_TRACK_MULTI_USER;
+    }
+  });
+
+  it("matcher 放行公开图标与 Web App Manifest，仍匹配受保护业务路径", () => {
+    const matcherRe = new RegExp(`^${config.matcher[0]}$`);
+    for (const publicAsset of [
+      "/favicon.ico",
+      "/icon.svg",
+      "/apple-icon.png",
+      "/apple-touch-icon.png",
+      "/manifest.webmanifest",
+      "/icons/icon-192.png",
+      "/icons/icon-512.png",
+    ]) {
+      expect(matcherRe.test(publicAsset)).toBe(false);
+    }
+    for (const protectedPath of ["/", "/settings", "/show/550", "/api/health"]) {
+      expect(matcherRe.test(protectedPath)).toBe(true);
     }
   });
 });

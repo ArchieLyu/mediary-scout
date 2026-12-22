@@ -216,6 +216,8 @@ interface TmdbTvDetails {
   }>;
   genres: number[];
   origin_country: string[];
+  /** 仅动画条目的罗马音 / 英文别名（来自 TMDB alternative_titles / translations）。 */
+  extra_aliases?: string[];
 }
 
 interface TmdbSeasonDetails {
@@ -257,6 +259,8 @@ interface TmdbMovieDetails {
   backdrop_path: string | null;
   genres: number[];
   origin_country: string[];
+  /** 仅动画条目的罗马音 / 英文别名（来自 TMDB alternative_titles / translations）。 */
+  extra_aliases?: string[];
 }
 
 export class TmdbMetadataProvider {
@@ -277,6 +281,7 @@ export class TmdbMetadataProvider {
     return parseTvDetails(
       await this.get(`tv/${tmdbId}`, {
         language: this.language,
+        append_to_response: "alternative_titles,translations",
       }),
     );
   }
@@ -320,7 +325,7 @@ export class TmdbMetadataProvider {
   async getTvEnrichment(tmdbId: number): Promise<TmdbTitleEnrichment> {
     const raw = await this.get(`tv/${tmdbId}`, {
       language: this.language,
-      append_to_response: "credits",
+      append_to_response: "credits,aggregate_credits",
     });
     return parseTitleEnrichment(raw, "tv");
   }
@@ -492,7 +497,7 @@ export async function prepareTrackingTarget(input: TvTrackingTargetInput): Promi
       title,
       originalTitle: normalizeTitle(details.original_name) || title,
       year: yearFromDate(details.first_air_date),
-      aliases: aliasList(title, details.original_name),
+      aliases: aliasList(title, details.original_name, details.extra_aliases),
       posterPath: details.poster_path,
       backdropPath: details.backdrop_path,
       overview: details.overview,
@@ -649,7 +654,7 @@ export async function prepareSeriesTarget(input: {
       title,
       originalTitle: normalizeTitle(details.original_name) || title,
       year: yearFromDate(details.first_air_date),
-      aliases: aliasList(title, details.original_name),
+      aliases: aliasList(title, details.original_name, details.extra_aliases),
       posterPath: details.poster_path,
       backdropPath: details.backdrop_path,
       overview: details.overview,
@@ -691,6 +696,13 @@ function parseTvDetails(value: unknown): TmdbTvDetails {
   if (!isRecord(value)) {
     throw new Error("TMDB TV details response must be an object");
   }
+  const genres = Array.isArray(value["genres"])
+    ? value["genres"]
+        .filter(isRecord)
+        .map((genre) => optionalNumberValue(genre["id"]))
+        .filter((id): id is number => id !== undefined)
+    : [];
+  const extraAliases = genres.includes(16) ? extractAnimeExtraAliases(value) : undefined;
   return {
     id: numberValue(value["id"]),
     name: stringValue(value["name"]),
@@ -706,15 +718,11 @@ function parseTvDetails(value: unknown): TmdbTvDetails {
     seasons: Array.isArray(value["seasons"])
       ? value["seasons"].filter(isRecord).map(optionalSeasonSummary)
       : [],
-    genres: Array.isArray(value["genres"])
-      ? value["genres"]
-          .filter(isRecord)
-          .map((genre) => optionalNumberValue(genre["id"]))
-          .filter((id): id is number => id !== undefined)
-      : [],
+    genres,
     origin_country: Array.isArray(value["origin_country"])
       ? value["origin_country"].filter((country): country is string => typeof country === "string")
       : [],
+    ...(extraAliases && extraAliases.length > 0 ? { extra_aliases: extraAliases } : {}),
   };
 }
 
@@ -1017,12 +1025,50 @@ function normalizeTitle(value: string): string {
   return value.trim();
 }
 
-function aliasList(title: string, originalTitle: string): string[] {
-  const normalizedOriginal = normalizeTitle(originalTitle);
-  if (!normalizedOriginal || normalizedOriginal === title) {
-    return [];
+/** 从 TMDB TV 的 alternative_titles / translations 提取罗马音与英文别名（优先 JP 罗马音，其次 US/en 译名）。 */
+function extractAnimeExtraAliases(value: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  const alt = isRecord(value["alternative_titles"]) && Array.isArray(value["alternative_titles"]["results"])
+    ? value["alternative_titles"]["results"].filter(isRecord)
+    : [];
+  const asciiRe = /^[A-Za-z0-9\s:'".,!?&/-]+$/;
+  for (const country of ["JP", "US"]) {
+    for (const row of alt) {
+      if (stringValue(row["iso_3166_1"]) !== country) continue;
+      const t = normalizeTitle(stringValue(row["title"]));
+      if (t && t.length >= 3 && asciiRe.test(t) && !out.includes(t)) {
+        out.push(t);
+        break;
+      }
+    }
   }
-  return [normalizedOriginal];
+  const trans = isRecord(value["translations"]) && Array.isArray(value["translations"]["translations"])
+    ? value["translations"]["translations"].filter(isRecord)
+    : [];
+  for (const row of trans) {
+    if (stringValue(row["iso_639_1"]) !== "en" || !isRecord(row["data"])) continue;
+    const t = normalizeTitle(stringValue(row["data"]["name"]));
+    if (t && t.length >= 3 && !out.includes(t)) {
+      out.push(t);
+      break;
+    }
+  }
+  return out;
+}
+
+function aliasList(title: string, originalTitle: string, extraAliases?: string[]): string[] {
+  const result: string[] = [];
+  const add = (raw: string) => {
+    const norm = normalizeTitle(raw);
+    if (norm && norm !== title && !result.includes(norm)) {
+      result.push(norm);
+    }
+  };
+  add(originalTitle);
+  for (const extra of extraAliases ?? []) {
+    add(extra);
+  }
+  return result;
 }
 
 function yearFromDate(value: string): number {
@@ -1088,19 +1134,65 @@ function uniqueNonEmptyNames(items: unknown, maxCount: number): string[] {
   return out;
 }
 
+const DIRECTOR_JOBS = new Set(["Director", "Series Director"]);
+const WRITER_JOBS = new Set([
+  "Screenplay",
+  "Writer",
+  "Story",
+  "Teleplay",
+  "Series Composition",
+  "Head Writer",
+]);
+
+function aggregateCrewMatches(
+  aggregateCrew: Record<string, unknown>[],
+  allowedJobs: ReadonlySet<string>,
+): Array<{ id: number; name: string; profilePath: string | null; episodes: number }> {
+  const matched: Array<{ id: number; name: string; profilePath: string | null; episodes: number }> = [];
+  for (const member of aggregateCrew) {
+    const jobs = Array.isArray(member["jobs"]) ? member["jobs"].filter(isRecord) : [];
+    let episodes = 0;
+    let hasMatchingJob = false;
+    for (const entry of jobs) {
+      const job = stringValue(entry["job"]).trim();
+      if (!allowedJobs.has(job)) continue;
+      hasMatchingJob = true;
+      episodes += Math.max(0, optionalNumberValue(entry["episode_count"]) ?? 0);
+    }
+    if (!hasMatchingJob) continue;
+    const id = Math.trunc(numberValue(member["id"]));
+    const name = stringValue(member["name"]).trim();
+    if (id > 0 && name) {
+      matched.push({
+        id,
+        name,
+        profilePath: sanitizeTmdbImagePath(member["profile_path"]),
+        episodes: episodes || Math.max(0, optionalNumberValue(member["total_episode_count"]) ?? 0),
+      });
+    }
+  }
+  matched.sort((a, b) => b.episodes - a.episodes || a.id - b.id);
+  return matched;
+}
+
 function parseEnrichedPeople(raw: Record<string, unknown>, kind: "movie" | "tv"): TmdbEnrichedPerson[] {
   const people: TmdbEnrichedPerson[] = [];
   const seen = new Set<string>();
-  const push = (person: TmdbEnrichedPerson) => {
-    if (!Number.isInteger(person.id) || person.id <= 0 || !person.name) return;
+  const push = (person: TmdbEnrichedPerson): boolean => {
+    if (!Number.isInteger(person.id) || person.id <= 0 || !person.name) return false;
     const key = `${person.type}:${person.id}`;
-    if (seen.has(key)) return;
+    if (seen.has(key)) return false;
     seen.add(key);
     people.push(person);
+    return true;
   };
 
   const credits = isRecord(raw["credits"]) ? raw["credits"] : {};
   const crew = Array.isArray(credits["crew"]) ? credits["crew"].filter(isRecord) : [];
+  const aggregateCredits = kind === "tv" && isRecord(raw["aggregate_credits"]) ? raw["aggregate_credits"] : {};
+  const aggregateCrew = Array.isArray(aggregateCredits["crew"])
+    ? aggregateCredits["crew"].filter(isRecord)
+    : [];
 
   // 1. Directors (and TV creators)
   let directorsCount = 0;
@@ -1109,14 +1201,17 @@ function parseEnrichedPeople(raw: Record<string, unknown>, kind: "movie" | "tv")
       if (!isRecord(creator) || directorsCount >= 4) continue;
       const id = Math.trunc(numberValue(creator["id"]));
       const name = stringValue(creator["name"]).trim();
-      if (id > 0 && name) {
+      if (
+        id > 0 &&
+        name &&
         push({
           id,
           name,
           role: "主创",
           type: "Director",
           profilePath: sanitizeTmdbImagePath(creator["profile_path"]),
-        });
+        })
+      ) {
         directorsCount += 1;
       }
     }
@@ -1124,42 +1219,80 @@ function parseEnrichedPeople(raw: Record<string, unknown>, kind: "movie" | "tv")
   for (const member of crew) {
     if (directorsCount >= 4) break;
     const job = stringValue(member["job"]).trim();
-    if (job !== "Director" && job !== "Series Director") continue;
+    if (!DIRECTOR_JOBS.has(job)) continue;
     const id = Math.trunc(numberValue(member["id"]));
     const name = stringValue(member["name"]).trim();
-    if (id > 0 && name) {
+    if (
+      id > 0 &&
+      name &&
       push({
         id,
         name,
         role: "导演",
         type: "Director",
         profilePath: sanitizeTmdbImagePath(member["profile_path"]),
-      });
+      })
+    ) {
       directorsCount += 1;
     }
   }
+  if (kind === "tv" && directorsCount < 4 && aggregateCrew.length > 0) {
+    for (const entry of aggregateCrewMatches(aggregateCrew, DIRECTOR_JOBS)) {
+      if (directorsCount >= 4) break;
+      if (
+        push({
+          id: entry.id,
+          name: entry.name,
+          role: "导演",
+          type: "Director",
+          profilePath: entry.profilePath,
+        })
+      ) {
+        directorsCount += 1;
+      }
+    }
+  }
 
-  // 2. Writers
+  // 2. Writers (incl. TV Teleplay & anime Series Composition)
   let writersCount = 0;
   for (const member of crew) {
-    if (writersCount >= 3) break;
+    if (writersCount >= 4) break;
     const job = stringValue(member["job"]).trim();
-    if (job !== "Screenplay" && job !== "Writer" && job !== "Story") continue;
+    if (!WRITER_JOBS.has(job)) continue;
     const id = Math.trunc(numberValue(member["id"]));
     const name = stringValue(member["name"]).trim();
-    if (id > 0 && name) {
+    if (
+      id > 0 &&
+      name &&
       push({
         id,
         name,
         role: "编剧",
         type: "Writer",
         profilePath: sanitizeTmdbImagePath(member["profile_path"]),
-      });
+      })
+    ) {
       writersCount += 1;
     }
   }
+  if (kind === "tv" && writersCount < 4 && aggregateCrew.length > 0) {
+    for (const entry of aggregateCrewMatches(aggregateCrew, WRITER_JOBS)) {
+      if (writersCount >= 4) break;
+      if (
+        push({
+          id: entry.id,
+          name: entry.name,
+          role: "编剧",
+          type: "Writer",
+          profilePath: entry.profilePath,
+        })
+      ) {
+        writersCount += 1;
+      }
+    }
+  }
 
-  // 3. Top billed cast (max 12)
+  // 3. Top billed cast (max 12; TV falls back to aggregate_credits.cast when credits.cast is sparse)
   const cast = Array.isArray(credits["cast"]) ? credits["cast"].filter(isRecord) : [];
   const sortedCast = [...cast].sort(
     (a, b) =>
@@ -1171,15 +1304,50 @@ function parseEnrichedPeople(raw: Record<string, unknown>, kind: "movie" | "tv")
     if (actorsCount >= 12) break;
     const id = Math.trunc(numberValue(member["id"]));
     const name = stringValue(member["name"]).trim();
-    if (id > 0 && name) {
+    if (
+      id > 0 &&
+      name &&
       push({
         id,
         name,
         role: stringValue(member["character"]).trim(),
         type: "Actor",
         profilePath: sanitizeTmdbImagePath(member["profile_path"]),
-      });
+      })
+    ) {
       actorsCount += 1;
+    }
+  }
+  if (kind === "tv" && actorsCount < 12) {
+    const aggregateCast = Array.isArray(aggregateCredits["cast"])
+      ? aggregateCredits["cast"].filter(isRecord)
+      : [];
+    const sortedAggCast = [...aggregateCast].sort(
+      (a, b) =>
+        (optionalNumberValue(a["order"]) ?? Number.MAX_SAFE_INTEGER) -
+          (optionalNumberValue(b["order"]) ?? Number.MAX_SAFE_INTEGER) ||
+        (optionalNumberValue(b["total_episode_count"]) ?? 0) -
+          (optionalNumberValue(a["total_episode_count"]) ?? 0),
+    );
+    for (const member of sortedAggCast) {
+      if (actorsCount >= 12) break;
+      const id = Math.trunc(numberValue(member["id"]));
+      const name = stringValue(member["name"]).trim();
+      const roles = Array.isArray(member["roles"]) ? member["roles"].filter(isRecord) : [];
+      const character = roles.length > 0 ? stringValue(roles[0]!["character"]).trim() : "";
+      if (
+        id > 0 &&
+        name &&
+        push({
+          id,
+          name,
+          role: character,
+          type: "Actor",
+          profilePath: sanitizeTmdbImagePath(member["profile_path"]),
+        })
+      ) {
+        actorsCount += 1;
+      }
     }
   }
 

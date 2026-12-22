@@ -30,6 +30,8 @@ interface ProwlarrFact {
 
 const BTIH_RE = /urn:btih:([0-9a-z]+)/i;
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
+/** Prowlarr 合并 Mikan 后单次可返上千条，按做种数降序保留前 120 条，避免 0 做种旧种挤掉高做种 BDRip。 */
+const MAX_PROWLARR_FACTS = 120;
 
 export class ProwlarrResourceProvider implements ResourceProvider {
   private readonly baseURL: string;
@@ -116,7 +118,8 @@ function collectFacts(releases: unknown[]): ProwlarrFact[] {
       downloadUrl,
     });
   }
-  return facts;
+  facts.sort((a, b) => (b.seeders ?? -1) - (a.seeders ?? -1));
+  return facts.slice(0, MAX_PROWLARR_FACTS);
 }
 
 export function createProwlarrResourceProviderFromEnv(

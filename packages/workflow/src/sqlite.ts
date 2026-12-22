@@ -29,6 +29,9 @@ import type {
   NotificationEvent,
   PlaybackProgress,
   ResourceSnapshot,
+  TitleFeedback,
+  TitleFeedbackCategory,
+  TitleFeedbackRating,
   TmdbEnrichmentKind,
   TmdbEnrichmentMeta,
   TmdbEnrichmentRecord,
@@ -336,6 +339,22 @@ export const SQLITE_SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS playback_progress_account ON playback_progress (account_id, last_played_at DESC);
   CREATE INDEX IF NOT EXISTS playback_progress_account_title ON playback_progress (account_id, media_type, tmdb_id);
+  CREATE TABLE IF NOT EXISTS title_feedback (
+    account_id text NOT NULL,
+    media_type text NOT NULL,
+    tmdb_id integer NOT NULL,
+    category text NOT NULL,
+    rating text NOT NULL,
+    title text NOT NULL,
+    year integer,
+    poster_path text,
+    genre_ids text NOT NULL DEFAULT '[]',
+    original_language text,
+    rated_at text NOT NULL,
+    updated_at text NOT NULL,
+    PRIMARY KEY (account_id, media_type, tmdb_id)
+  );
+  CREATE INDEX IF NOT EXISTS title_feedback_account ON title_feedback (account_id, updated_at DESC);
   CREATE TABLE IF NOT EXISTS local_subtitles (
     id text PRIMARY KEY,
     account_id text NOT NULL,
@@ -1990,7 +2009,16 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
     const stmt = this.db.prepare(
       "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 'present'), ?) " +
-        "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO NOTHING",
+        "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
+        "file_ids = excluded.file_ids, " +
+        "size_bytes = COALESCE(excluded.size_bytes, episode_copies.size_bytes), " +
+        "quality = COALESCE(excluded.quality, episode_copies.quality), " +
+        "run_id = excluded.run_id, " +
+        "recorded_at = excluded.recorded_at, " +
+        "verified_at = excluded.verified_at " +
+        "WHERE episode_copies.file_status <> 'missing_on_drive' " +
+        "AND json_array_length(episode_copies.file_ids) = 0 " +
+        "AND json_array_length(excluded.file_ids) > 0",
     );
     let inserted = 0;
     const tx = this.db.transaction(() => {
@@ -2208,6 +2236,68 @@ export class SqliteWorkflowRepository implements WorkflowRepository {
       )
       .all(...params) as SqlitePlaybackProgressRow[];
     return rows.map((row) => mapSqlitePlaybackProgressRow(row));
+  }
+
+  async upsertTitleFeedback(entry: TitleFeedback): Promise<void> {
+    const genreIds = entry.genreIds.filter((g) => Number.isInteger(g) && g > 0);
+    this.db
+      .prepare(
+        "INSERT INTO title_feedback (account_id, media_type, tmdb_id, category, rating, title, year, poster_path, genre_ids, original_language, rated_at, updated_at) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+          "ON CONFLICT (account_id, media_type, tmdb_id) DO UPDATE SET " +
+          "category = excluded.category, rating = excluded.rating, title = excluded.title, " +
+          "year = excluded.year, poster_path = excluded.poster_path, genre_ids = excluded.genre_ids, " +
+          "original_language = excluded.original_language, updated_at = excluded.updated_at",
+      )
+      .run(
+        entry.accountId,
+        entry.mediaType,
+        Math.trunc(entry.tmdbId),
+        entry.category,
+        entry.rating,
+        entry.title,
+        entry.year !== null && Number.isFinite(entry.year) ? Math.trunc(entry.year) : null,
+        entry.posterPath,
+        JSON.stringify(genreIds),
+        entry.originalLanguage,
+        entry.ratedAt,
+        entry.updatedAt,
+      );
+  }
+
+  async deleteTitleFeedback(input: {
+    accountId: string;
+    mediaType: "movie" | "tv";
+    tmdbId: number;
+  }): Promise<boolean> {
+    const res = this.db
+      .prepare("DELETE FROM title_feedback WHERE account_id = ? AND media_type = ? AND tmdb_id = ?")
+      .run(input.accountId, input.mediaType, Math.trunc(input.tmdbId));
+    return res.changes > 0;
+  }
+
+  async getTitleFeedback(input: {
+    accountId: string;
+    mediaType: "movie" | "tv";
+    tmdbId: number;
+  }): Promise<TitleFeedback | null> {
+    const row = this.db
+      .prepare(
+        "SELECT account_id, media_type, tmdb_id, category, rating, title, year, poster_path, genre_ids, original_language, rated_at, updated_at " +
+          "FROM title_feedback WHERE account_id = ? AND media_type = ? AND tmdb_id = ?",
+      )
+      .get(input.accountId, input.mediaType, Math.trunc(input.tmdbId)) as SqliteTitleFeedbackRow | undefined;
+    return row ? mapSqliteTitleFeedbackRow(row) : null;
+  }
+
+  async listTitleFeedback(accountId: string): Promise<TitleFeedback[]> {
+    const rows = this.db
+      .prepare(
+        "SELECT account_id, media_type, tmdb_id, category, rating, title, year, poster_path, genre_ids, original_language, rated_at, updated_at " +
+          "FROM title_feedback WHERE account_id = ? ORDER BY updated_at DESC",
+      )
+      .all(accountId) as SqliteTitleFeedbackRow[];
+    return rows.map((row) => mapSqliteTitleFeedbackRow(row));
   }
 
   async upsertLocalSubtitle(
@@ -2956,6 +3046,50 @@ function mapSqlitePlaybackProgressRow(row: SqlitePlaybackProgressRow): PlaybackP
     played: Boolean(row.played),
     playCount: Number(row.play_count),
     lastPlayedAt: String(row.last_played_at),
+  };
+}
+
+interface SqliteTitleFeedbackRow {
+  account_id: string;
+  media_type: string;
+  tmdb_id: number;
+  category: string;
+  rating: string;
+  title: string;
+  year: number | null;
+  poster_path: string | null;
+  genre_ids: string;
+  original_language: string | null;
+  rated_at: string;
+  updated_at: string;
+}
+
+function mapSqliteTitleFeedbackRow(row: SqliteTitleFeedbackRow): TitleFeedback {
+  const mediaType: "movie" | "tv" = row.media_type === "movie" ? "movie" : "tv";
+  const category: TitleFeedbackCategory =
+    row.category === "movie" ? "movie" : row.category === "anime" ? "anime" : "tv";
+  let genreIds: number[] = [];
+  try {
+    const parsed = JSON.parse(row.genre_ids) as unknown;
+    if (Array.isArray(parsed)) {
+      genreIds = parsed.filter((g): g is number => typeof g === "number" && Number.isInteger(g) && g > 0);
+    }
+  } catch {
+    genreIds = [];
+  }
+  return {
+    accountId: String(row.account_id),
+    mediaType,
+    tmdbId: Number(row.tmdb_id),
+    category,
+    rating: row.rating as TitleFeedbackRating,
+    title: String(row.title),
+    year: row.year === null || row.year === undefined ? null : Number(row.year),
+    posterPath: row.poster_path === null ? null : String(row.poster_path),
+    genreIds,
+    originalLanguage: row.original_language === null ? null : String(row.original_language),
+    ratedAt: String(row.rated_at),
+    updatedAt: String(row.updated_at),
   };
 }
 

@@ -26,6 +26,9 @@ import {
   type NotificationEvent,
   type PlaybackProgress,
   type ResourceSnapshot,
+  type TitleFeedback,
+  type TitleFeedbackCategory,
+  type TitleFeedbackRating,
   type TmdbEnrichmentKind,
   type TmdbEnrichmentMeta,
   type TmdbEnrichmentRecord,
@@ -315,6 +318,22 @@ const SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS playback_progress_account ON playback_progress (account_id, last_played_at DESC);
   CREATE INDEX IF NOT EXISTS playback_progress_account_title ON playback_progress (account_id, media_type, tmdb_id);
+  CREATE TABLE IF NOT EXISTS title_feedback (
+    account_id text NOT NULL,
+    media_type text NOT NULL,
+    tmdb_id int NOT NULL,
+    category text NOT NULL,
+    rating text NOT NULL,
+    title text NOT NULL,
+    year int,
+    poster_path text,
+    genre_ids jsonb NOT NULL DEFAULT '[]'::jsonb,
+    original_language text,
+    rated_at text NOT NULL,
+    updated_at text NOT NULL,
+    PRIMARY KEY (account_id, media_type, tmdb_id)
+  );
+  CREATE INDEX IF NOT EXISTS title_feedback_account ON title_feedback (account_id, updated_at DESC);
   CREATE TABLE IF NOT EXISTS local_subtitles (
     id text PRIMARY KEY,
     account_id text NOT NULL,
@@ -1805,7 +1824,16 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
         const res = await client.query(
           "INSERT INTO episode_copies (tracked_season_id, episode_code, storage_id, file_ids, size_bytes, quality, run_id, recorded_at, file_status, verified_at) " +
             "VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, COALESCE($9::text, 'present'), $10::text) " +
-            "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO NOTHING",
+            "ON CONFLICT (tracked_season_id, episode_code, storage_id) DO UPDATE SET " +
+            "file_ids = EXCLUDED.file_ids, " +
+            "size_bytes = COALESCE(EXCLUDED.size_bytes, episode_copies.size_bytes), " +
+            "quality = COALESCE(EXCLUDED.quality, episode_copies.quality), " +
+            "run_id = EXCLUDED.run_id, " +
+            "recorded_at = EXCLUDED.recorded_at, " +
+            "verified_at = EXCLUDED.verified_at " +
+            "WHERE episode_copies.file_status <> 'missing_on_drive' " +
+            "AND jsonb_array_length(episode_copies.file_ids) = 0 " +
+            "AND jsonb_array_length(EXCLUDED.file_ids) > 0",
           [
             copy.trackedSeasonId,
             copy.episodeCode,
@@ -1978,6 +2006,71 @@ export class PostgresWorkflowRepository implements WorkflowRepository {
       params,
     );
     return result.rows.map((row) => mapPgPlaybackProgressRow(row));
+  }
+
+  async upsertTitleFeedback(entry: TitleFeedback): Promise<void> {
+    await this.ensureSchema();
+    const genreIds = entry.genreIds.filter((g) => Number.isInteger(g) && g > 0);
+    await this.pool.query(
+      "INSERT INTO title_feedback (account_id, media_type, tmdb_id, category, rating, title, year, poster_path, genre_ids, original_language, rated_at, updated_at) " +
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12) " +
+        "ON CONFLICT (account_id, media_type, tmdb_id) DO UPDATE SET " +
+        "category = EXCLUDED.category, rating = EXCLUDED.rating, title = EXCLUDED.title, " +
+        "year = EXCLUDED.year, poster_path = EXCLUDED.poster_path, genre_ids = EXCLUDED.genre_ids, " +
+        "original_language = EXCLUDED.original_language, updated_at = EXCLUDED.updated_at",
+      [
+        entry.accountId,
+        entry.mediaType,
+        Math.trunc(entry.tmdbId),
+        entry.category,
+        entry.rating,
+        entry.title,
+        entry.year !== null && Number.isFinite(entry.year) ? Math.trunc(entry.year) : null,
+        entry.posterPath,
+        JSON.stringify(genreIds),
+        entry.originalLanguage,
+        entry.ratedAt,
+        entry.updatedAt,
+      ],
+    );
+  }
+
+  async deleteTitleFeedback(input: {
+    accountId: string;
+    mediaType: "movie" | "tv";
+    tmdbId: number;
+  }): Promise<boolean> {
+    await this.ensureSchema();
+    const result = await this.pool.query(
+      "DELETE FROM title_feedback WHERE account_id = $1 AND media_type = $2 AND tmdb_id = $3",
+      [input.accountId, input.mediaType, Math.trunc(input.tmdbId)],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  async getTitleFeedback(input: {
+    accountId: string;
+    mediaType: "movie" | "tv";
+    tmdbId: number;
+  }): Promise<TitleFeedback | null> {
+    await this.ensureSchema();
+    const result = await this.pool.query<PgTitleFeedbackRow>(
+      "SELECT account_id, media_type, tmdb_id, category, rating, title, year, poster_path, genre_ids, original_language, rated_at, updated_at " +
+        "FROM title_feedback WHERE account_id = $1 AND media_type = $2 AND tmdb_id = $3",
+      [input.accountId, input.mediaType, Math.trunc(input.tmdbId)],
+    );
+    const row = result.rows[0];
+    return row ? mapPgTitleFeedbackRow(row) : null;
+  }
+
+  async listTitleFeedback(accountId: string): Promise<TitleFeedback[]> {
+    await this.ensureSchema();
+    const result = await this.pool.query<PgTitleFeedbackRow>(
+      "SELECT account_id, media_type, tmdb_id, category, rating, title, year, poster_path, genre_ids, original_language, rated_at, updated_at " +
+        "FROM title_feedback WHERE account_id = $1 ORDER BY updated_at DESC",
+      [accountId],
+    );
+    return result.rows.map((row) => mapPgTitleFeedbackRow(row));
   }
 
   async upsertLocalSubtitle(
@@ -3059,6 +3152,54 @@ function mapPgPlaybackProgressRow(row: PgPlaybackProgressRow): PlaybackProgress 
     played: Boolean(row.played),
     playCount: Number(row.play_count),
     lastPlayedAt: String(row.last_played_at),
+  };
+}
+
+interface PgTitleFeedbackRow {
+  account_id: string;
+  media_type: string;
+  tmdb_id: number | string;
+  category: string;
+  rating: string;
+  title: string;
+  year: number | string | null;
+  poster_path: string | null;
+  genre_ids: unknown;
+  original_language: string | null;
+  rated_at: string;
+  updated_at: string;
+}
+
+function parseGenreIdsJson(raw: unknown): number[] {
+  let arr: unknown = raw;
+  if (typeof arr === "string") {
+    try {
+      arr = JSON.parse(arr);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(arr)) return [];
+  return arr.filter((g): g is number => typeof g === "number" && Number.isInteger(g) && g > 0);
+}
+
+function mapPgTitleFeedbackRow(row: PgTitleFeedbackRow): TitleFeedback {
+  const mediaType: "movie" | "tv" = row.media_type === "movie" ? "movie" : "tv";
+  const category: TitleFeedbackCategory =
+    row.category === "movie" ? "movie" : row.category === "anime" ? "anime" : "tv";
+  return {
+    accountId: String(row.account_id),
+    mediaType,
+    tmdbId: Number(row.tmdb_id),
+    category,
+    rating: row.rating as TitleFeedbackRating,
+    title: String(row.title),
+    year: row.year === null || row.year === undefined ? null : Number(row.year),
+    posterPath: row.poster_path === null ? null : String(row.poster_path),
+    genreIds: parseGenreIdsJson(row.genre_ids),
+    originalLanguage: row.original_language === null ? null : String(row.original_language),
+    ratedAt: String(row.rated_at),
+    updatedAt: String(row.updated_at),
   };
 }
 

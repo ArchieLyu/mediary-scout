@@ -116,4 +116,19 @@ describe("getInProgressTitles", () => {
     expect(inProgress.map((t) => t.tmdbId).sort()).toEqual([7, 9]);
     expect(inProgress.find((t) => t.tmdbId === 7)).toMatchObject({ title: "Fresh", posterPath: "/p7.jpg" });
   });
+
+  it("buildTitleCreditsFromPeople groups directors, creators, writers, and cast cleanly", () => {
+    expect(hub.buildTitleCreditsFromPeople(undefined)).toBeUndefined();
+    expect(hub.buildTitleCreditsFromPeople([])).toBeUndefined();
+    const credits = hub.buildTitleCreditsFromPeople([
+      { id: 1, name: "文斯·吉里根", role: "主创", type: "Director", profilePath: "/v.jpg" },
+      { id: 2, name: "米歇尔·麦克拉伦", role: "导演", type: "Director", profilePath: "/m.jpg" },
+      { id: 3, name: "彼得·古尔德", role: "编剧", type: "Writer", profilePath: null },
+      { id: 4, name: "布莱恩·科兰斯顿", role: "Walter White", type: "Actor", profilePath: "/w.jpg" },
+    ]);
+    expect(credits?.creators.map((p) => p.name)).toEqual(["文斯·吉里根"]);
+    expect(credits?.directors.map((p) => p.name)).toEqual(["米歇尔·麦克拉伦"]);
+    expect(credits?.writers.map((p) => p.name)).toEqual(["彼得·古尔德"]);
+    expect(credits?.cast.map((p) => `${p.name}:${p.role}`)).toEqual(["布莱恩·科兰斯顿:Walter White"]);
+  });
 });

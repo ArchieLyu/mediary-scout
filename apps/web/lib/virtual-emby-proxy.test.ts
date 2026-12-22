@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { DriveDownloadLinkCache } from "@media-track/workflow";
-import { streamProxiedDownload, streamProxiedSubtitle } from "./virtual-emby-proxy";
+import {
+  isRetryableUpstreamStreamError,
+  streamProxiedDownload,
+  streamProxiedSubtitle,
+} from "./virtual-emby-proxy";
 import { getVirtualEmbyTmdbImageBaseUrl } from "./workflow-runtime";
 
 describe("streamProxiedDownload (zero-buffering Range proxy)", () => {
@@ -463,6 +467,127 @@ describe("streamProxiedDownload (zero-buffering Range proxy)", () => {
       fetchImpl: vi.fn(async () => new Response(payload, { status: 200 })),
     });
     expect(ignoredRangeRes.status).toBe(502);
+  });
+
+  it("resumes seamlessly from exact byte offset on mid-stream UND_ERR_RES_CONTENT_LENGTH_MISMATCH", async () => {
+    const causeErr = Object.assign(new Error("Response body length does not match content-length header"), {
+      code: "UND_ERR_RES_CONTENT_LENGTH_MISMATCH",
+    });
+    const wrappedErr = new TypeError("terminated", { cause: causeErr });
+    expect(isRetryableUpstreamStreamError(wrappedErr)).toBe(true);
+    expect(isRetryableUpstreamStreamError(new Error("permission denied"))).toBe(false);
+
+    const payload = "0123456789abcdefghijKLMNOPQRST"; // 30 bytes
+    const enc = new TextEncoder();
+    const seenRanges: string[] = [];
+    let droppedOnce = false;
+
+    const chunkedRes = await streamProxiedDownload({
+      method: "GET",
+      rangeHeader: "bytes=0-",
+      chunkSizeBytes: 10,
+      link: { url: "https://dl.quark.example/vid.mkv", headers: {}, supportsRedirect: false, fileSize: payload.length },
+      storageId: "cs_qk",
+      fileId: "fid_resume_chunked",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async (_url: string, init: RequestInit) => {
+        const range = String((init.headers as Record<string, string>)?.Range ?? "");
+        seenRanges.push(range);
+        const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        if (start === 10 && !droppedOnce) {
+          droppedOnce = true;
+          let sent = false;
+          const flaky = new ReadableStream<Uint8Array>({
+            pull(ctrl) {
+              if (!sent) {
+                sent = true;
+                ctrl.enqueue(enc.encode(payload.slice(10, 14))); // 仅发 4 字节后断流
+              } else {
+                ctrl.error(wrappedErr);
+              }
+            },
+          });
+          return new Response(flaky, {
+            status: 206,
+            headers: {
+              "Content-Range": `bytes ${start}-${end}/${payload.length}`,
+              "Content-Length": String(end - start + 1),
+              ETag: '"v1"',
+            },
+          });
+        }
+        const slice = payload.slice(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            "Content-Range": `bytes ${start}-${end}/${payload.length}`,
+            "Content-Length": String(slice.length),
+            ETag: '"v1"',
+          },
+        });
+      }),
+    });
+
+    expect(await chunkedRes.text()).toBe(payload);
+    expect(seenRanges).toEqual(["bytes=0-9", "bytes=10-19", "bytes=14-23", "bytes=24-29"]);
+
+    // 小 Range（不触发多片拆分）的 206 单段流同样支持精确断点续传
+    const ptRanges: string[] = [];
+    let ptDropped = false;
+    const ptRes = await streamProxiedDownload({
+      method: "GET",
+      rangeHeader: "bytes=0-9",
+      chunkSizeBytes: 1024,
+      link: { url: "https://dl.quark.example/vid.mkv", headers: {}, supportsRedirect: false, fileSize: payload.length },
+      storageId: "cs_qk",
+      fileId: "fid_resume_pt",
+      resolveFreshLink: vi.fn(),
+      cache: new DriveDownloadLinkCache(),
+      fetchImpl: vi.fn(async (_url: string, init: RequestInit) => {
+        const range = String((init.headers as Record<string, string>)?.Range ?? "");
+        ptRanges.push(range);
+        const m = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        if (start === 0 && !ptDropped) {
+          ptDropped = true;
+          let sent = false;
+          const flaky = new ReadableStream<Uint8Array>({
+            pull(ctrl) {
+              if (!sent) {
+                sent = true;
+                ctrl.enqueue(enc.encode(payload.slice(0, 3)));
+              } else {
+                ctrl.error(wrappedErr);
+              }
+            },
+          });
+          return new Response(flaky, {
+            status: 206,
+            headers: {
+              "Content-Range": `bytes 0-9/${payload.length}`,
+              "Content-Length": "10",
+              ETag: '"v1"',
+            },
+          });
+        }
+        const slice = payload.slice(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            "Content-Range": `bytes ${start}-${end}/${payload.length}`,
+            "Content-Length": String(slice.length),
+            ETag: '"v1"',
+          },
+        });
+      }),
+    });
+
+    expect(await ptRes.text()).toBe("0123456789");
+    expect(ptRanges).toEqual(["bytes=0-9", "bytes=3-9"]);
   });
 });
 

@@ -1,6 +1,6 @@
 import { Suspense } from "react";
 import Link from "next/link";
-import { Activity, Aperture, Bell, Library, Settings } from "lucide-react";
+import { Activity, Bell, Library, Settings } from "lucide-react";
 import { resolveIsDesktop } from "../lib/workflow-runtime";
 import { globalNavHref } from "@media-track/workflow";
 import { SearchNavLink } from "./search-memory";
@@ -26,23 +26,29 @@ export function AppSidebar({
 }) {
   return (
     <aside className="sidebar">
-      <div className="brand">
-        <span className="brand-mark">
-          <Aperture size={18} aria-hidden />
-        </span>
-        <span className="brand-copy">
-          <strong>巡影 · Mediary Scout</strong>
-          <span>多网盘媒体 agent</span>
-        </span>
-      </div>
+      <div className="sidebar-top-bar">
+        <Link className="brand" href={basePath}>
+          <span className="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <rect x="2.5" y="4.5" width="19" height="15" rx="3" stroke="currentColor" strokeWidth="2.1" />
+              <path d="M6.5 4.5v15M17.5 4.5v15" stroke="currentColor" strokeWidth="1.5" strokeOpacity="0.55" />
+              <polygon points="10.2,8.8 15.8,12 10.2,15.2" fill="currentColor" />
+            </svg>
+          </span>
+          <span className="brand-copy">
+            <strong>CineVault</strong>
+            <span>私人影音库</span>
+          </span>
+        </Link>
 
-      {/* Account identity — mobile top-bar copy (desktop keeps the footer one).
-          Single-user/demo → AccountIdentityLoader returns null → empty. */}
-      <Suspense fallback={null}>
-        <div className="sidebar-top-identity">
-          <AccountIdentityLoader />
-        </div>
-      </Suspense>
+        {/* Account identity — mobile top-bar copy (desktop keeps the footer one).
+            Single-user/demo → AccountIdentityLoader returns null → empty. */}
+        <Suspense fallback={null}>
+          <div className="sidebar-top-identity">
+            <AccountIdentityLoader />
+          </div>
+        </Suspense>
+      </div>
 
       <nav aria-label="主导航">
         <ul className="nav-list">

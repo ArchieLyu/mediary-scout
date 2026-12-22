@@ -225,6 +225,8 @@ export interface RunAcquisitionV2Result extends AcquisitionAgentResult {
     rejected: Array<{ episode: string; label: string; sizeBytes: number | null; linkKey: string | null; reason: string }>;
     /** Paths (relative to the library dir) of the rejected files, still in place. */
     oldFiles: string[];
+    /** Exact rejected file entries (episode + scoped/raw fileId + path) for post-replace auto-recycle. */
+    rejectedFileEntries?: Array<{ episode: string; fileId: string; path: string }>;
     /** Whether the agent identified an episode in this run (a successful
      *  rejectCurrentSource, a no-file declaration included). False with a TV message
      *  without tags = no episode came out of its words (see UserMessageReply.unidentified). */
@@ -339,6 +341,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   const replaceRejected: NonNullable<RunAcquisitionV2Result["replacement"]>["rejected"] = [];
   const newlyRejected: NonNullable<RunAcquisitionV2Result["replacement"]>["rejected"] = [];
   const oldFiles = new Set<string>();
+  const rejectedFileEntries = new Map<string, { episode: string; fileId: string; path: string }>();
   let rejectedPersistFailed = false;
   // Concurrent callers share one in-flight read (the sandbox re-checks every cached
   // candidate at once after a rejection); nothing is cached past that read.
@@ -521,7 +524,12 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
                 note(r);
                 fresh.push(r);
               }
-              for (const i of items) oldFiles.add(i.path);
+              for (const i of items) {
+                oldFiles.add(i.path);
+                if (!rejectedFileEntries.has(i.fileId)) {
+                  rejectedFileEntries.set(i.fileId, { episode: i.episode, fileId: i.fileId, path: i.path });
+                }
+              }
               if (fresh.length === 0) return;
               replaceRejected.push(...fresh);
               newlyRejected.push(...newCopies);
@@ -608,7 +616,12 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
   if (!request.stagingRecovery) {
     try {
       const rawKeyword = request.target.title; // bare title (中文名), no quality/subtitle/year
-      await sandbox.primeRawSnapshot(rawKeyword);
+      const isAnimeProfile =
+        request.searchProfile === "jp-anime" ||
+        request.searchProfile === "cn-anime" ||
+        request.searchProfile === "generic-anime";
+      const extraKeywords = isAnimeProfile ? request.target.aliases.slice(0, 2) : [];
+      await sandbox.primeRawSnapshot(rawKeyword, extraKeywords);
       prefetchedCandidateCount = sandbox.viewResourceSnapshot().candidateCount;
     } catch (error) {
       // Provider unavailable → no pre-warm; agent will searchResources normally.
@@ -853,6 +866,7 @@ export async function runAcquisitionV2(request: RunAcquisitionV2Request): Promis
             results: [...replaceResults.values()],
             rejected: newlyRejected,
             oldFiles: [...oldFiles],
+            rejectedFileEntries: [...rejectedFileEntries.values()],
             identified: sandbox.identifiedThisRun(),
             ...(rejectedPersistFailed ? { rejectedPersistFailed: true } : {}),
           },

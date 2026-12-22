@@ -185,6 +185,8 @@ export function proxy(request: NextRequest): NextResponse {
 }
 
 export const config = {
-  // Gate pages; exclude the auth API, the login page, Next internals and assets.
-  matcher: ["/((?!api/auth|login|_next/static|_next/image|favicon.ico).*)"],
+  // Gate pages; exclude the auth API, the login page, Next internals and public icon/manifest assets.
+  matcher: [
+    "/((?!api/auth|login|_next/static|_next/image|favicon\\.ico|icon\\.svg|apple-icon\\.png|apple-touch-icon\\.png|manifest\\.webmanifest|icons/).*)",
+  ],
 };

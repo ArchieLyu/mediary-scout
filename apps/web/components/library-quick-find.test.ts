@@ -14,29 +14,55 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  */
 const h = vi.hoisted(() => {
   const focus = vi.fn();
-  return {
-    query: "" as string,
+  const state = {
+    slots: [] as unknown[],
+    cursor: 0,
     push: vi.fn(),
     focus,
     inputRef: { current: { focus } },
+    reset() {
+      this.slots = [""];
+      this.cursor = 0;
+    },
+    get query(): string {
+      return typeof this.slots[0] === "string" ? this.slots[0] : "";
+    },
+    set query(val: string) {
+      this.slots[0] = val;
+    },
   };
+  return state;
 });
 
 vi.mock("react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react")>();
   return {
     ...actual,
-    useState: () => [
-      h.query,
-      (next: string | ((prev: string) => string)) => {
-        h.query = typeof next === "function" ? next(h.query) : next;
-      },
-    ],
+    useState: (initial: unknown) => {
+      const idx = h.cursor;
+      h.cursor += 1;
+      if (!(idx in h.slots)) {
+        h.slots[idx] = typeof initial === "function" ? (initial as () => unknown)() : initial;
+      }
+      return [
+        h.slots[idx],
+        (next: unknown) => {
+          h.slots[idx] = typeof next === "function" ? (next as (prev: unknown) => unknown)(h.slots[idx]) : next;
+        },
+      ];
+    },
+    useEffect: () => undefined,
+    useMemo: <T,>(fn: () => T) => fn(),
     useRef: () => h.inputRef,
   };
 });
 
-vi.mock("next/navigation", () => ({ useRouter: () => ({ push: h.push }) }));
+vi.mock("next/navigation", () => ({
+  useRouter: () => {
+    h.cursor = 0;
+    return { push: h.push };
+  },
+}));
 
 import { createElement, isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";

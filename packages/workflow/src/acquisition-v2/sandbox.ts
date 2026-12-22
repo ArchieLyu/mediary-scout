@@ -116,14 +116,74 @@ function candidateBrandKey(c: ResourceSnapshotV2["candidates"][number]): string 
   return "";
 }
 
+const LOW_QUALITY_RE =
+  /(?:\b(?:720p|480p|360p|hdts|hdtc|tsrip|camrip|hdcam|cam)\b|枪版|抢先版|清晰版|tc版|ts版)/iu;
+const FOUR_K_RE = /(?:\b(?:4k|2160p|uhd)\b|4K)/iu;
+const REMUX_DISC_RE = /(?:\b(?:remux|bdmv)\b|原盘|蓝光原盘)/iu;
+const HDR_DV_RE = /(?:\b(?:hdr10\+?|hdr|dv|dovi|dolby[\s._-]*vision)\b|杜比视界)/iu;
+const BLURAY_RE = /(?:\b(?:bluray|blu-ray|bdrip|bdremux)\b|蓝光)/iu;
+const LEGIT_SOURCE_RE = /(?:\b(?:remux|bdmv|bluray|blu-ray|bdrip|bdremux|web-dl|webdl)\b|原盘)/iu;
+const FAKE_HD_RE = /(?:60\s*(?:帧|fps)|120\s*(?:帧|fps)|ai\s*(?:修复|4k|超清)|插帧)/iu;
+const FULL_HD_RE = /(?:\b(?:1080p|web-dl|webdl|webrip)\b|高码|1080P)/iu;
+const TRUSTED_GROUP_RE =
+  /(?:\b(?:wiki|chd|hdhome|frds|cmct|pter|mteam|ctrlhd|flux|ntb|hone|vcb-studio|dbd-raws|reinforce|moozzi2|lolihouse|kamigami|uha-wings)\b|喵萌|桜都|诸神)/iu;
+const MODERN_CODEC_RE = /(?:\b(?:x265|hevc|h\.?265|10bit|10-bit|ma10p|av1)\b)/iu;
+const GOOD_AUDIO_RE = /(?:\b(?:truehd|atmos|dts-hd|dts|ddp|eac3|flac)\b)/iu;
+const MKV_RE = /(?:\.mkv\b|\bmkv\b)/iu;
+
+/** 按四步优先级对标题画质打分（大档位按 100 分拉开，同档内按口碑组/编码/音轨/封装细排）：
+ *  600+: 4K REMUX / 蓝光原盘
+ *  500+: 4K HDR / 杜比视界（排除无正经来源标的 60帧/AI 假高清）
+ *  400+: 常规 4K / 2160p / UHD（排除无正经来源标的 60帧/AI 假高清）
+ *  300+: 1080p REMUX / BluRay / BDRip / 蓝光
+ *  200+: 1080p / WEB-DL / 以及被降权的无源 60帧/AI 假高清
+ *  100+: 未标清晰度的常规条目
+ *  0   : 明确低清 / 枪版 / 抢先版 */
+export function candidateQualityRank(title: string): number {
+  if (LOW_QUALITY_RE.test(title)) return 0;
+
+  const is4k = FOUR_K_RE.test(title);
+  const isRemuxOrDisc = REMUX_DISC_RE.test(title);
+  const isFakeHd = FAKE_HD_RE.test(title) && !LEGIT_SOURCE_RE.test(title);
+
+  let base: number;
+  if (is4k && isRemuxOrDisc) {
+    base = 600;
+  } else if (is4k && !isFakeHd && HDR_DV_RE.test(title)) {
+    base = 500;
+  } else if (is4k && !isFakeHd) {
+    base = 400;
+  } else if (!isFakeHd && (isRemuxOrDisc || BLURAY_RE.test(title))) {
+    base = 300;
+  } else if (FULL_HD_RE.test(title) || isFakeHd) {
+    base = 200;
+  } else {
+    base = 100;
+  }
+
+  // 同档位细排加分（上限 +35，绝不跨大档位）
+  let bonus = 0;
+  if (TRUSTED_GROUP_RE.test(title)) bonus += 20;
+  if (MODERN_CODEC_RE.test(title)) bonus += 8;
+  if (GOOD_AUDIO_RE.test(title)) bonus += 5;
+  if (MKV_RE.test(title)) bonus += 2;
+  return base + bonus;
+}
+
 /** Select the candidate indices that `viewResourceSnapshot` will display.
- *  - Single-brand (or untagged) snapshots keep the exact top-120 slice (`0..119`).
+ *  - Each drive bucket is ranked by title quality (4K REMUX > 4K HDR > 4K >
+ *    1080p BluRay/REMUX > 1080p WEB-DL > untagged > 720p/CAM) with stable
+ *    original-order tie-breaking, so high-spec releases buried deep in a
+ *    2000-row PanSou response are never truncated away.
+ *  - Single-brand (or untagged) snapshots keep up to 120 rows.
  *  - Multi-brand snapshots sample round-robin across distinct brands (up to 60 per
- *    brand, 180 total), then sort the chosen indices in original order so one
- *    dominant brand (e.g. 600 Quark links) cannot starve other connected drives. */
+ *    brand, 180 total) so one dominant brand cannot starve other connected drives. */
 export function selectRawSnapshotVisibleIndices(
   candidates: readonly ResourceSnapshotV2["candidates"][number][],
 ): number[] {
+  const ranks = candidates.map((c) => candidateQualityRank(c.title));
+  const compareByRank = (a: number, b: number): number => ranks[b]! - ranks[a]! || a - b;
+
   const buckets = new Map<string, number[]>();
   for (let i = 0; i < candidates.length; i += 1) {
     const key = candidateBrandKey(candidates[i]!);
@@ -133,12 +193,13 @@ export function selectRawSnapshotVisibleIndices(
   }
   const nonEmptyBrands = [...buckets.keys()].filter((k) => k !== "");
   if (nonEmptyBrands.length <= 1) {
-    const count = Math.min(candidates.length, RAW_SNAPSHOT_ROW_LIMIT);
-    return Array.from({ length: count }, (_, i) => i);
+    const allIndices = Array.from({ length: candidates.length }, (_, i) => i);
+    allIndices.sort(compareByRank);
+    return allIndices.slice(0, RAW_SNAPSHOT_ROW_LIMIT);
   }
 
   const bucketLists = [...buckets.values()].map((indices) =>
-    indices.slice(0, MULTI_BRAND_PER_DRIVE_LIMIT),
+    [...indices].sort(compareByRank).slice(0, MULTI_BRAND_PER_DRIVE_LIMIT),
   );
   const picked: number[] = [];
   let depth = 0;
@@ -154,7 +215,7 @@ export function selectRawSnapshotVisibleIndices(
     if (!addedInRound) break;
     depth += 1;
   }
-  return picked.sort((a, b) => a - b);
+  return picked.sort(compareByRank);
 }
 
 /** Below this many rows a majority of ⚠ can still point at something (2 of 3 is a
@@ -177,8 +238,24 @@ function presentSnapshotForAgent(
   legend: string | undefined;
   allDroppedWarning: string | undefined;
 } {
+  const sortByQualityIfFullView = (
+    list: readonly ResourceSnapshotV2["candidates"][number][],
+  ): ResourceSnapshotV2["candidates"] => {
+    if (visibleIndices !== undefined) return [...list];
+    return list
+      .map((item, idx) => ({ item, rank: candidateQualityRank(item.title), idx }))
+      .sort((a, b) => b.rank - a.rank || a.idx - b.idx)
+      .map((entry) => entry.item);
+  };
+
   const scores = snapshot.prefilterScores;
-  if (!scores) return { snapshot, legend: undefined, allDroppedWarning: undefined };
+  if (!scores) {
+    return {
+      snapshot: visibleIndices === undefined ? { ...snapshot, candidates: sortByQualityIfFullView(snapshot.candidates) } : snapshot,
+      legend: undefined,
+      allDroppedWarning: undefined,
+    };
+  }
   // The legend explains a ⚠ the agent can SEE. viewResourceSnapshot truncates its
   // rows, so a flag past the cut must not pull in a legend for a document that has
   // no flag in it. `visibleIndices` undefined = every row is shown (searchResources).
@@ -196,7 +273,11 @@ function presentSnapshotForAgent(
   const shownFlagged = shown.filter((flag) => flag !== "").length;
   if (shown.length >= JEV_FLAG_NOISE_MIN_ROWS && shownFlagged > shown.length / 2) {
     const { prefilterScores: _scores, prefilterDropped: _dropped, ...rest } = snapshot;
-    return { snapshot: rest, legend: JEV_FLAGS_SUPPRESSED_NOTE, allDroppedWarning: undefined };
+    return {
+      snapshot: visibleIndices === undefined ? { ...rest, candidates: sortByQualityIfFullView(rest.candidates) } : rest,
+      legend: JEV_FLAGS_SUPPRESSED_NOTE,
+      allDroppedWarning: undefined,
+    };
   }
   let flagged = 0;
   const candidates = snapshot.candidates.map((c, index) => {
@@ -209,7 +290,7 @@ function presentSnapshotForAgent(
   const { prefilterScores: _scores, prefilterDropped: _dropped, ...rest } = snapshot;
   const dropped = snapshot.prefilterDropped ?? 0;
   return {
-    snapshot: { ...rest, candidates },
+    snapshot: { ...rest, candidates: sortByQualityIfFullView(candidates) },
     legend: flagged > 0 ? JEV_UNCERTAIN_LEGEND : undefined,
     allDroppedWarning: candidates.length === 0 && dropped > 0 ? jevAllDroppedWarning(dropped) : undefined,
   };
@@ -2215,7 +2296,7 @@ export class TaskSandbox {
    *  落点择优,重试只在可用时才落重试那份:重试可用→取重试那份;重试仍坏→落首搜那份
    *  (不把手里那份换成更坏的结果);两次都抛→抛第二次的错(orchestrator 按「无预搜」
    *  降级,agent 自己搜)。 */
-  async primeRawSnapshot(keyword: string): Promise<void> {
+  async primeRawSnapshot(keyword: string, extraKeywords: readonly string[] = []): Promise<void> {
     const normalized = normalizeSearchKeyword(keyword);
     // Perform the search WITHOUT marking it as seen by the agent (don't add to
     // seenKeywords) — so it doesn't consume the distinct search budget.
@@ -2256,6 +2337,52 @@ export class TaskSandbox {
 
     // Record in observed snapshots so transferCandidate can resolve candidate ids
     this.observedSnapshots.set(snapshot.id, snapshot);
+
+    // 动漫等场景允许附加日文原名/罗马音补搜，并合并去重到同一份活期文档里（不消耗搜索预算）
+    const dedupedExtras: string[] = [];
+    const seenExtraNorms = new Set<string>([normalized]);
+    for (const rawExtra of extraKeywords) {
+      const trimmed = rawExtra.trim();
+      if (!trimmed) continue;
+      const normExtra = normalizeSearchKeyword(trimmed);
+      if (!normExtra || seenExtraNorms.has(normExtra)) continue;
+      seenExtraNorms.add(normExtra);
+      dedupedExtras.push(trimmed);
+      if (dedupedExtras.length >= 2) break;
+    }
+
+    if (dedupedExtras.length > 0) {
+      const extraSettled = await Promise.allSettled(
+        dedupedExtras.map(async (extra) => ({
+          extra,
+          snap: await this.provider.search(extra),
+        })),
+      );
+      const seenCandidateKeys = new Set<string>(
+        snapshot.candidates.map((c) => `${c.drive ?? c.driveLabel ?? ""}::${c.title}`),
+      );
+      const mergedCandidates = [...snapshot.candidates];
+      for (const res of extraSettled) {
+        if (res.status !== "fulfilled") continue;
+        const { extra, snap } = res.value;
+        const normExtra = normalizeSearchKeyword(extra);
+        this.logSearch(extra, { outcome: "ok", snapshot: snap });
+        this.snapshotByKeyword.set(normExtra, snap);
+        this.searchCountByKeyword.set(normExtra, 1);
+        this.observedSnapshots.set(snap.id, snap);
+        for (const c of snap.candidates) {
+          const key = `${c.drive ?? c.driveLabel ?? ""}::${c.title}`;
+          if (seenCandidateKeys.has(key)) continue;
+          seenCandidateKeys.add(key);
+          mergedCandidates.push(c);
+        }
+      }
+      if (mergedCandidates.length > snapshot.candidates.length) {
+        snapshot = { ...snapshot, candidates: mergedCandidates };
+        this.snapshotByKeyword.set(normalized, snapshot);
+        this.observedSnapshots.set(snapshot.id, snapshot);
+      }
+    }
 
     // Store for viewResourceSnapshot
     this.rawSnapshot = snapshot;

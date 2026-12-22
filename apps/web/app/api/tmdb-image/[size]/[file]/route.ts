@@ -10,12 +10,28 @@ import {
   getLocalTmdbImageCache,
 } from "../../../../../lib/workflow-runtime";
 
+function logImageFailure(
+  method: string,
+  size: string,
+  file: string,
+  status: number,
+  reason: string,
+  startedAt: number,
+): void {
+  console.warn(
+    `[tmdb-image] ${method} ${size}/${file} -> ${status} (${reason}, ${Date.now() - startedAt}ms)`,
+  );
+}
+
 async function handle(
   request: NextRequest,
   context: { params: Promise<{ size: string; file: string }> },
 ): Promise<Response> {
+  const startedAt = Date.now();
+  const method = request.method.toUpperCase();
   const { size, file } = await context.params;
   if (!isAllowedTmdbImageSize(size) || !isSafeTmdbImageFileName(file)) {
+    logImageFailure(method, size, file, 404, "invalid", startedAt);
     return new Response("Not Found", {
       status: 404,
       headers: { "Cache-Control": "no-store" },
@@ -35,13 +51,15 @@ async function handle(
   }
 
   const cache = getLocalTmdbImageCache();
-  const isHead = request.method.toUpperCase() === "HEAD";
+  const isHead = method === "HEAD";
   if (isHead) {
     const head = await cache.headMeta(size, file);
     if (head.kind === "invalid" || head.kind === "not_found") {
+      logImageFailure(method, size, file, 404, head.kind, startedAt);
       return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
     }
     if (head.kind === "upstream_error") {
+      logImageFailure(method, size, file, 502, head.kind, startedAt);
       return new Response(null, { status: 502, headers: { "Cache-Control": "no-store" } });
     }
     return new Response(null, {
@@ -59,12 +77,14 @@ async function handle(
 
   const result = await cache.getOrFetch(size, file);
   if (result.kind === "invalid" || result.kind === "not_found") {
+    logImageFailure(method, size, file, 404, result.kind, startedAt);
     return new Response("Not Found", {
       status: 404,
       headers: { "Cache-Control": "no-store" },
     });
   }
   if (result.kind === "upstream_error") {
+    logImageFailure(method, size, file, 502, result.kind, startedAt);
     return new Response("Image upstream unavailable", {
       status: 502,
       headers: { "Cache-Control": "no-store" },

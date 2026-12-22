@@ -19,6 +19,7 @@ import { isDemoModeClient } from "../lib/demo-mode";
 import { demoCompletedItems, demoInProgressActivityItems } from "../lib/demo-session";
 import { useDemoAcquisitions, useDemoInProgress } from "../lib/use-demo-session";
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
+import { PosterImage } from "./poster-image";
 
 const POLL_MS = 2600;
 
@@ -107,11 +108,11 @@ export function ActivityFeed({ storageId }: { storageId?: string | undefined }) 
 
 function poster(posterPath: string | null, title: string, tone: string) {
   const src = tmdbImageUrl(posterPath, "w342");
+  const fallback = <span className={`act-poster act-poster-fallback tone-${tone}`}>{title.slice(0, 2)}</span>;
   return src ? (
-    // eslint-disable-next-line @next/next/no-img-element
-    <img className="act-poster" src={src} alt="" loading="lazy" />
+    <PosterImage className="act-poster" src={src} alt="" loading="lazy" fallback={fallback} />
   ) : (
-    <span className={`act-poster act-poster-fallback tone-${tone}`}>{title.slice(0, 2)}</span>
+    fallback
   );
 }
 

@@ -9,6 +9,10 @@ import {
   normalizeThrottleKey,
 } from "./login-throttle";
 import {
+  executeUntrackDriveCleanup,
+  planUntrackDriveCleanup,
+} from "./untrack-drive-cleanup";
+import {
   PanSouResourceProvider,
   createProtectedPan115CookieStorageExecutorFromEnv,
   createBootstrapPan115CookieStorageExecutor,
@@ -647,41 +651,120 @@ export function notificationWindowSince(): string {
   return new Date(Date.now() - NOTIFICATION_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
 }
 
-/** 取消追踪:解析当前工作区 scope 后委派仓库删除该剧/季的追踪记录(不碰网盘文件)。
+export interface UntrackTrackedTitleResult {
+  status: "untracked" | "not_found" | "in_flight" | "drive_cleanup_failed";
+  removedSeasons: number;
+  removedDirectories?: number;
+  removedFiles?: number;
+  errorMessage?: string;
+}
+
+/** 取消追踪:解析当前工作区 scope 后委派仓库删除该剧/季的追踪记录。
+ *  可选 deleteDriveFiles=true 时，先做 in-flight 校验并将关联网盘目录/独占文件移入回收站，
+ *  确认网盘删除成功后再移除追踪记录，避免产生网盘孤儿文件。
  *  mediaKind 区分 movie/tv 命名空间(同一数字 id 可同时是电影和剧集)。 */
 export async function untrackTrackedTitle(
   tmdbId: number,
   storageId: string | undefined,
   mediaKind: "movie" | "tv",
   seasonNumber?: number,
-): Promise<{ status: "untracked" | "not_found" | "in_flight"; removedSeasons: number }> {
+  deleteDriveFiles = false,
+): Promise<UntrackTrackedTitleResult> {
   const scope = await getActiveWorkspaceScope(storageId);
   const repo = getWorkflowRepository();
-  if (scope.connectedStorageId !== null) {
-    return repo.untrackTitle(tmdbId, scope, mediaKind, seasonNumber);
-  }
-  const states = (await repo.listTrackedSeasonStates(scope)).filter(
+
+  const states = await repo.listTrackedSeasonStates(scope);
+  const matchingStates = states.filter(
     (state) =>
       state.title.tmdbId === tmdbId &&
       (state.title.type === "movie") === (mediaKind === "movie") &&
       (seasonNumber === undefined || state.season.seasonNumber === seasonNumber),
   );
-  if (states.length === 0) {
+  if (matchingStates.length === 0) {
     return { status: "not_found", removedSeasons: 0 };
   }
-  const targetSeasonIds = new Set(states.map((s) => s.season.id));
+  const targetSeasonIds = new Set(matchingStates.map((s) => s.season.id));
   const activeRuns = await repo.listActiveWorkflowRuns(scope);
   const hasActiveRun = activeRuns.some(
     (snap) =>
       snap.title.tmdbId === tmdbId &&
       (snap.title.type === "movie") === (mediaKind === "movie") &&
-      ((snap.workflowRun.status === "running" && snap.workflowRun.kind !== "staging_recovery" && targetSeasonIds.has(snap.season.id)) ||
+      ((snap.workflowRun.status === "running" &&
+        snap.workflowRun.kind !== "staging_recovery" &&
+        targetSeasonIds.has(snap.season.id)) ||
         snap.workflowRun.kind === "replace_request"),
   );
   if (hasActiveRun) {
     return { status: "in_flight", removedSeasons: 0 };
   }
-  const storageIds = [...new Set(states.map((s) => s.connectedStorageId))];
+
+  let removedDirectories = 0;
+  let removedFiles = 0;
+
+  if (deleteDriveFiles) {
+    const [allAccountStates, storages] = await Promise.all([
+      scope.connectedStorageId === null
+        ? Promise.resolve(states)
+        : repo.listTrackedSeasonStates(scope.accountId),
+      repo.listConnectedStorages(scope.accountId),
+    ]);
+    // 收集可能涉及共用目录校验的季 ID，仅拉取最小必要的 episode_copies
+    const targetDirKeys = new Set(
+      matchingStates
+        .map((s) =>
+          s.connectedStorageId && s.season.storageDirectoryId
+            ? `${s.connectedStorageId}::${s.season.storageDirectoryId.trim()}`
+            : "",
+        )
+        .filter(Boolean),
+    );
+    const relevantSeasonIds = [
+      ...new Set(
+        allAccountStates
+          .filter(
+            (s) =>
+              s.connectedStorageId &&
+              s.season.storageDirectoryId &&
+              targetDirKeys.has(`${s.connectedStorageId}::${s.season.storageDirectoryId.trim()}`),
+          )
+          .map((s) => s.season.id),
+      ),
+    ];
+    const copies =
+      relevantSeasonIds.length > 0 && repo.listEpisodeCopiesForSeasons
+        ? await repo.listEpisodeCopiesForSeasons(relevantSeasonIds).catch(() => [])
+        : [];
+
+    const plan = planUntrackDriveCleanup({
+      targetStates: matchingStates,
+      allAccountStates,
+      storages,
+      copies,
+    });
+    const cleanup = await executeUntrackDriveCleanup({
+      plan,
+      storages,
+      createExecutor: createScanExecutorForStorage,
+    });
+    if (!cleanup.ok) {
+      return {
+        status: "drive_cleanup_failed",
+        removedSeasons: 0,
+        errorMessage: cleanup.errors.join("；"),
+      };
+    }
+    removedDirectories = cleanup.removedDirectories;
+    removedFiles = cleanup.removedFiles;
+  }
+
+  if (scope.connectedStorageId !== null) {
+    const res = await repo.untrackTitle(tmdbId, scope, mediaKind, seasonNumber);
+    return {
+      ...res,
+      ...(deleteDriveFiles ? { removedDirectories, removedFiles } : {}),
+    };
+  }
+  const storageIds = [...new Set(matchingStates.map((s) => s.connectedStorageId))];
   let removedSeasons = 0;
   for (const sid of storageIds) {
     const res = await repo.untrackTitle(
@@ -697,7 +780,11 @@ export async function untrackTrackedTitle(
       removedSeasons += res.removedSeasons;
     }
   }
-  return { status: removedSeasons > 0 ? "untracked" : "not_found", removedSeasons };
+  return {
+    status: removedSeasons > 0 ? "untracked" : "not_found",
+    removedSeasons,
+    ...(deleteDriveFiles ? { removedDirectories, removedFiles } : {}),
+  };
 }
 
 /** Resolve a global page's (通知/活动/设置) active workspace from its `?w` param.
@@ -2231,13 +2318,15 @@ let tmdbWarmInFlight = false;
  *  tight latency budget. No-op in demo mode. */
 export async function ensureVirtualEmbyTmdbEnrichment(
   targets: readonly TmdbEnrichmentTarget[],
+  accountId?: string,
 ): Promise<void> {
   if (isDemoMode() || targets.length === 0) return;
   const repository = getWorkflowRepository();
+  const settingsReader = accountId ? getAccountScopedSettings(accountId) : repository;
   await tmdbEnrichmentCoordinator.ensureTargetsWithinBudget({
     repository,
     getProvider: async () => {
-      const accesses = await getTmdbAccesses(repository);
+      const accesses = await getTmdbAccesses(settingsReader);
       return accesses.length > 0 ? createTmdbMetadataProvider(accesses) : null;
     },
     targets,

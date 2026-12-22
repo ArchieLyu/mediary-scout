@@ -17,13 +17,17 @@ import {
   type MediaTitle,
   type PlaybackProgress,
   type PreparedSeriesTarget,
+  type TitleFeedbackRating,
+  type TmdbEnrichedPerson,
 } from "@media-track/workflow";
+import { isDemoMode } from "./demo-mode";
 import { findDemoCandidateByTmdbId } from "./demo-candidates";
 import {
   aggregateAiring,
   aggregateStateFromSeasons,
   libraryWallAiring,
   libraryWallState,
+  summarizeTrackedSeasons,
   type LibraryWallStateValue,
   type TitleAggregateState,
 } from "./title-aggregate";
@@ -31,6 +35,7 @@ import { createTtlMemo } from "./series-target-memo";
 import { InMemoryJsonCache, PostgresMediaSearchCache, type DurableJsonCache } from "./tmdb-cache";
 import {
   ensureDemoSeeded,
+  ensureVirtualEmbyTmdbEnrichment,
   frozenDriveMessage,
   getAccountScopedSettings,
   getActiveWorkspaceScope,
@@ -74,6 +79,59 @@ export interface TitleHubSeason {
 
 export type { TitleAggregateState };
 
+export interface TitleCreditPerson {
+  id: number;
+  name: string;
+  role: string;
+  profilePath: string | null;
+}
+
+export interface TitleCredits {
+  /** 明确标注为导演的人员 */
+  directors: TitleCreditPerson[];
+  /** 剧集 TMDB created_by 主创 */
+  creators: TitleCreditPerson[];
+  /** 编剧 / 系列构成 */
+  writers: TitleCreditPerson[];
+  /** 主演（按番位排序，最多 12 位） */
+  cast: TitleCreditPerson[];
+}
+
+export function buildTitleCreditsFromPeople(
+  people: readonly TmdbEnrichedPerson[] | undefined,
+): TitleCredits | undefined {
+  if (!people || people.length === 0) return undefined;
+  const directors: TitleCreditPerson[] = [];
+  const creators: TitleCreditPerson[] = [];
+  const writers: TitleCreditPerson[] = [];
+  const cast: TitleCreditPerson[] = [];
+
+  for (const p of people) {
+    const item: TitleCreditPerson = {
+      id: p.id,
+      name: p.name,
+      role: p.role,
+      profilePath: p.profilePath,
+    };
+    if (p.type === "Director") {
+      if (p.role === "主创") {
+        creators.push(item);
+      } else {
+        directors.push(item);
+      }
+    } else if (p.type === "Writer") {
+      writers.push(item);
+    } else if (p.type === "Actor") {
+      cast.push(item);
+    }
+  }
+
+  if (directors.length === 0 && creators.length === 0 && writers.length === 0 && cast.length === 0) {
+    return undefined;
+  }
+  return { directors, creators, writers, cast };
+}
+
 export interface TitleHubView {
   kind: "tv";
   mediaType?: "tv" | "anime";
@@ -92,6 +150,8 @@ export interface TitleHubView {
   untrackedSeasonNumbers: number[];
   /** A queued/running acquisition for this title — disables all acquire buttons. */
   acquiring: boolean;
+  credits?: TitleCredits;
+  feedbackRating?: TitleFeedbackRating | null;
 }
 
 /** A movie has no seasons — its detail page is a single status, not a season grid. */
@@ -117,6 +177,8 @@ export interface MovieHubView {
   embyItemId?: string;
   allMissingOnDrive?: boolean;
   progressLabel?: string;
+  credits?: TitleCredits;
+  feedbackRating?: TitleFeedbackRating | null;
 }
 
 export type DetailView = TitleHubView | MovieHubView;
@@ -239,22 +301,44 @@ function driveBadgeLabel(provider: string | undefined, fallbackLabel?: string | 
 export async function getTitleHubView(
   tmdbId: number,
   storageId?: string,
-  options?: { allowProxyStreams?: boolean },
+  options?: {
+    allowProxyStreams?: boolean;
+    preloaded?: {
+      scope: Awaited<ReturnType<typeof getActiveWorkspaceScope>>;
+      allTrackedStates: Awaited<ReturnType<ReturnType<typeof getWorkflowRepository>["listTrackedSeasonStates"]>>;
+    };
+  },
 ): Promise<TitleHubView | null> {
   const allowProxyStreams = options?.allowProxyStreams ?? true;
   const repository = getWorkflowRepository();
-  const scope = await getActiveWorkspaceScope(storageId);
-  await ensureDemoSeeded(repository);
-  const trackedStates = (await repository.listTrackedSeasonStates(scope)).filter(
+  let scope: Awaited<ReturnType<typeof getActiveWorkspaceScope>>;
+  let allTrackedStates: Awaited<ReturnType<typeof repository.listTrackedSeasonStates>>;
+  if (options?.preloaded) {
+    scope = options.preloaded.scope;
+    allTrackedStates = options.preloaded.allTrackedStates;
+  } else {
+    scope = await getActiveWorkspaceScope(storageId);
+    await ensureDemoSeeded(repository);
+    allTrackedStates = await repository.listTrackedSeasonStates(scope);
+  }
+  const trackedStates = allTrackedStates.filter(
     // tv AND anime are season-shaped detail pages; only movies are excluded.
     (state) => state.title.tmdbId === tmdbId && state.title.type !== "movie",
   );
-  const target = await seriesTargetFor(tmdbId);
+  const dbTitle = trackedStates[0]?.title;
+  const resolvedMediaType: "tv" | "anime" = dbTitle?.type === "anime" ? "anime" : "tv";
+  const [target, storages, progressRows, activeRuns] = await Promise.all([
+    seriesTargetFor(tmdbId),
+    repository.listConnectedStorages(scope.accountId),
+    repository.listPlaybackProgress
+      ? repository.listPlaybackProgress(scope.accountId, { tmdbId, mediaType: resolvedMediaType })
+      : Promise.resolve([] as PlaybackProgress[]),
+    repository.listActiveWorkflowRuns(scope),
+  ]);
   if (trackedStates.length === 0 && target === null) {
     return null;
   }
 
-  const storages = await repository.listConnectedStorages(scope.accountId);
   const storageMetaById = new Map(
     storages.map((s) => [s.id, { provider: s.provider, label: s.label }]),
   );
@@ -264,11 +348,6 @@ export async function getTitleHubView(
     return allowProxyStreams || isDirectRedirectProvider(metaInfo.provider);
   };
 
-  const dbTitle = trackedStates[0]?.title;
-  const resolvedMediaType: "tv" | "anime" = dbTitle?.type === "anime" ? "anime" : "tv";
-  const progressRows: PlaybackProgress[] = repository.listPlaybackProgress
-    ? await repository.listPlaybackProgress(scope.accountId, { tmdbId, mediaType: resolvedMediaType })
-    : [];
   const progressBySeasonEp = new Map<string, PlaybackProgress>();
   for (const row of progressRows) {
     if (row.tmdbId === tmdbId && row.mediaType === resolvedMediaType) {
@@ -305,17 +384,31 @@ export async function getTitleHubView(
     ]),
   ].sort((a, b) => a - b);
 
+  // 并行拉取各已追踪季的详情状态，消除逐季串行 N+1 往返
+  const statusViewBySeason = new Map<
+    number,
+    Awaited<ReturnType<typeof getTrackedSeasonStatusView>>
+  >();
+  await Promise.all(
+    seasonNumbers.map(async (seasonNumber) => {
+      const tracked = trackedBySeason.get(seasonNumber);
+      if (!tracked) return;
+      const view = await getTrackedSeasonStatusView({
+        repository,
+        trackedSeasonId: tracked.season.id,
+        scope,
+      });
+      statusViewBySeason.set(seasonNumber, view);
+    }),
+  );
+
   const seasons: TitleHubSeason[] = [];
   for (const seasonNumber of seasonNumbers) {
     const tracked = trackedBySeason.get(seasonNumber);
     const targetSeason = target?.seasons.find((season) => season.seasonNumber === seasonNumber);
     if (tracked) {
       const seasonGroup = statesBySeason.get(seasonNumber) ?? [tracked];
-      const view = await getTrackedSeasonStatusView({
-        repository,
-        trackedSeasonId: tracked.season.id,
-        scope,
-      });
+      const view = statusViewBySeason.get(seasonNumber);
       const episodesWithBadges: TitleHubEpisode[] = (view?.episodes ?? []).map((ep) => {
         const rawDrives = ep.drives ?? [];
         const driveBadges: EpisodeDriveBadge[] = rawDrives.map((d) => {
@@ -418,7 +511,7 @@ export async function getTitleHubView(
   const aggregate = aggregateStateFromSeasons(seasons);
   const airing = aggregateAiring(seasons);
 
-  const acquiring = (await repository.listActiveWorkflowRuns(scope)).some(
+  const acquiring = activeRuns.some(
     (snapshot) => snapshot.title.tmdbId === tmdbId && isUserVisibleWorkflowKind(snapshot.workflowRun.kind),
   );
 
@@ -433,6 +526,83 @@ export async function getTitleHubView(
     untrackedSeasonNumbers,
     acquiring,
   };
+}
+
+const tvAggregateCreditsUpgraded = new Set<number>();
+const CREDITS_UPGRADE_TIMEOUT_MS = 2_500;
+
+/** 复用 tmdb_enrichment_cache 按需加载演职员（导演/主创/编剧/主演）；
+ *  对上线前缓存的老版 TV 条目（缺少 aggregate_credits 导演/编剧）自动静默补拉一次。 */
+async function loadTitleCredits(
+  kind: "movie" | "tv",
+  tmdbId: number,
+  accountId: string,
+): Promise<TitleCredits | undefined> {
+  if (isDemoMode() || !Number.isInteger(tmdbId) || tmdbId <= 0) return undefined;
+  const repository = getWorkflowRepository();
+  const target = { tmdbKind: kind, tmdbId, seasonNumber: 0 } as const;
+
+  try {
+    await ensureVirtualEmbyTmdbEnrichment([target], accountId);
+  } catch {
+    // 降级：继续尝试读取本地已有缓存
+  }
+
+  let people: TmdbEnrichedPerson[] | undefined;
+  if (repository.getTmdbEnrichment) {
+    try {
+      const record = await repository.getTmdbEnrichment(target);
+      people = record?.titleData?.people;
+    } catch {
+      people = undefined;
+    }
+  }
+
+  // 若 TV 旧缓存缺少导演或编剧，静默用带 aggregate_credits 的接口补拉一次并回写
+  if (
+    kind === "tv" &&
+    !tvAggregateCreditsUpgraded.has(tmdbId) &&
+    people &&
+    !people.some((p) => p.type === "Writer") &&
+    !people.some((p) => p.type === "Director" && p.role === "导演")
+  ) {
+    tvAggregateCreditsUpgraded.add(tmdbId);
+    if (tvAggregateCreditsUpgraded.size > 500) {
+      tvAggregateCreditsUpgraded.clear();
+      tvAggregateCreditsUpgraded.add(tmdbId);
+    }
+    try {
+      const accesses = await getTmdbAccesses(getAccountScopedSettings(accountId));
+      if (accesses.length > 0) {
+        const provider = createTmdbMetadataProvider(accesses);
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const fresh = await Promise.race([
+          provider.getTvEnrichment(tmdbId),
+          new Promise<null>((resolve) => {
+            timer = setTimeout(() => resolve(null), CREDITS_UPGRADE_TIMEOUT_MS);
+          }),
+        ]).finally(() => {
+          if (timer !== undefined) clearTimeout(timer);
+        });
+        if (fresh) {
+          people = fresh.people;
+          if (repository.upsertTmdbEnrichment) {
+            await repository.upsertTmdbEnrichment({
+              tmdbKind: "tv",
+              tmdbId,
+              seasonNumber: 0,
+              titleData: fresh,
+              fetchedAt: new Date().toISOString(),
+            });
+          }
+        }
+      }
+    } catch {
+      // 忽略补拉失败，继续使用已有缓存
+    }
+  }
+
+  return buildTitleCreditsFromPeople(people);
 }
 
 /**
@@ -454,20 +624,55 @@ export async function getDetailView(
   await ensureDemoSeeded(repository);
   const now = new Date().toISOString();
 
-  const trackedForTitle = (await repository.listTrackedSeasonStates(scope)).filter(
-    (state) => state.title.tmdbId === tmdbId,
-  );
+  const attachCredits = async (view: DetailView | null): Promise<DetailView | null> => {
+    if (!view) return null;
+    const [credits, feedback] = await Promise.all([
+      loadTitleCredits(view.kind, view.tmdbId, scope.accountId),
+      repository.getTitleFeedback
+        ? repository
+            .getTitleFeedback({
+              accountId: scope.accountId,
+              mediaType: view.kind,
+              tmdbId: view.tmdbId,
+            })
+            .catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    return {
+      ...view,
+      ...(credits ? { credits } : {}),
+      feedbackRating: feedback?.rating ?? null,
+    };
+  };
+
+  const allTrackedStates = await repository.listTrackedSeasonStates(scope);
+  const trackedForTitle = allTrackedStates.filter((state) => state.title.tmdbId === tmdbId);
   const movieStates = trackedForTitle.filter((state) => state.title.type === "movie");
   if (movieStates.length > 0) {
     const movieState = movieStates[0]!;
-    const acquiring = (await repository.listActiveWorkflowRuns(scope)).some(
+    const [activeRuns, storages, union, movieProgress] = await Promise.all([
+      repository.listActiveWorkflowRuns(scope),
+      repository.listConnectedStorages(scope.accountId),
+      repository.obtainedEpisodesForSeason
+        ? repository.obtainedEpisodesForSeason(movieState.season.id, scope.accountId)
+        : Promise.resolve(null),
+      repository.getPlaybackProgress
+        ? repository.getPlaybackProgress({
+            accountId: scope.accountId,
+            tmdbId,
+            mediaType: "movie",
+            seasonNumber: 1,
+            episodeNumber: 1,
+          })
+        : Promise.resolve(null),
+    ]);
+    const acquiring = activeRuns.some(
       (snapshot) => snapshot.title.tmdbId === tmdbId && isUserVisibleWorkflowKind(snapshot.workflowRun.kind),
     );
     let obtained = movieStates.some((s) => s.episodes.some((episode) => episode.obtained));
     const driveBadges: EpisodeDriveBadge[] = [];
     let hasUsableMovieFile = false;
     let hasDirectPlayableMovieFile = false;
-    const storages = await repository.listConnectedStorages(scope.accountId);
     const storageMetaById = new Map(
       storages.map((s) => [s.id, { provider: s.provider, label: s.label }]),
     );
@@ -476,8 +681,7 @@ export async function getDetailView(
       if (!metaInfo) return false;
       return allowProxyStreams || isDirectRedirectProvider(metaInfo.provider);
     };
-    if (repository.obtainedEpisodesForSeason) {
-      const union = await repository.obtainedEpisodesForSeason(movieState.season.id, scope.accountId);
+    if (union) {
       if (scope.connectedStorageId === null && union.some((c) => c.obtained)) {
         obtained = true;
       }
@@ -537,15 +741,6 @@ export async function getDetailView(
       !hasUsableMovieFile &&
       driveBadges.length > 0 &&
       driveBadges.every((d) => d.fileStatus === "missing_on_drive");
-    const movieProgress = repository.getPlaybackProgress
-      ? await repository.getPlaybackProgress({
-          accountId: scope.accountId,
-          tmdbId,
-          mediaType: "movie",
-          seasonNumber: 1,
-          episodeNumber: 1,
-        })
-      : null;
     const progressLabel = formatPlaybackProgressLabel(movieProgress);
     const embyItemId =
       obtained && !allMissingOnDrive && hasUsableMovieFile && hasDirectPlayableMovieFile
@@ -553,11 +748,13 @@ export async function getDetailView(
         : undefined;
     const reserved = isMovieUnreleased(movieState.title.releaseDate, now);
     const state = acquiring ? "acquiring" : reserved ? "reserved" : obtained ? "acquired" : "missing";
-    return movieHubViewFromTitle(movieState.title, state, acquiring, obtained, driveBadges, {
-      ...(embyItemId ? { embyItemId } : {}),
-      ...(allMissingOnDrive ? { allMissingOnDrive: true } : {}),
-      ...(progressLabel ? { progressLabel } : {}),
-    });
+    return attachCredits(
+      movieHubViewFromTitle(movieState.title, state, acquiring, obtained, driveBadges, {
+        ...(embyItemId ? { embyItemId } : {}),
+        ...(allMissingOnDrive ? { allMissingOnDrive: true } : {}),
+        ...(progressLabel ? { progressLabel } : {}),
+      }),
+    );
   }
 
   // Untracked title: TMDB's movie/tv id namespaces collide (movie 278 ≠ tv 278).
@@ -576,18 +773,21 @@ export async function getDetailView(
   if (typeHint === "movie") {
     const movie = await untrackedMovie();
     if (movie) {
-      return movie;
+      return attachCredits(movie);
     }
   }
 
-  // Season-shaped (tv/anime) hub — same drive scope. Covers tracked tv + TMDB tv target.
-  const tv = await getTitleHubView(tmdbId, storageId, { allowProxyStreams });
+  // Season-shaped (tv/anime) hub — reuse already-fetched scope & tracked states.
+  const tv = await getTitleHubView(tmdbId, storageId, {
+    allowProxyStreams,
+    preloaded: { scope, allTrackedStates },
+  });
   if (tv) {
-    return tv;
+    return attachCredits(tv);
   }
 
   // Last resort: a movie known to TMDB (e.g. no typeHint).
-  return untrackedMovie();
+  return attachCredits(await untrackedMovie());
 }
 
 function movieHubViewFromTitle(
@@ -688,6 +888,7 @@ export async function queueRemainingSeasons(
 export interface LibraryWallEntry {
   tmdbId: number;
   title: string;
+  originalTitle?: string | null;
   year: number;
   type: "movie" | "tv" | "anime";
   posterPath: string | null;
@@ -702,6 +903,14 @@ export interface LibraryWallEntry {
   /** Orthogonal to `state`: still releasing. A `partial` + `airing` card shows
    *  both ⚠️有缺集 and 追更中. */
   airing: boolean;
+  /** TMDB 十分制评分（来自 tmdb_enrichment_cache，保留 1 位小数） */
+  tmdbRating?: number | null;
+  /** 最近一次入库时间（ISO 字符串，来自 episode_copies.recordedAt） */
+  addedAt?: string | null;
+  /** 最近一次观看时间（ISO 字符串，来自 playback_progress.lastPlayedAt） */
+  lastPlayedAt?: string | null;
+  /** 用户显式「看过」评价（love / like / meh / dislike） */
+  feedbackRating?: TitleFeedbackRating | null;
 }
 
 export interface LibraryTypeCounts {
@@ -718,77 +927,126 @@ export async function getLibraryWall(storageId?: string): Promise<LibraryWallEnt
   const now = new Date().toISOString();
   const states = await repository.listTrackedSeasonStates(scope);
   const byTitle = new Map<number, typeof states>();
+  const distinctSeasonIds: string[] = [];
+  const seenSeasonId = new Set<string>();
+  const enrichKeys: Array<{ tmdbKind: "movie" | "tv"; tmdbId: number }> = [];
+  const seenEnrichKey = new Set<string>();
   for (const state of states) {
     const list = byTitle.get(state.title.tmdbId) ?? [];
     list.push(state);
     byTitle.set(state.title.tmdbId, list);
+    if (!seenSeasonId.has(state.season.id)) {
+      seenSeasonId.add(state.season.id);
+      distinctSeasonIds.push(state.season.id);
+    }
+    const kind: "movie" | "tv" = state.title.type === "movie" ? "movie" : "tv";
+    const ek = `${kind}:${state.title.tmdbId}`;
+    if (!seenEnrichKey.has(ek)) {
+      seenEnrichKey.add(ek);
+      enrichKeys.push({ tmdbKind: kind, tmdbId: state.title.tmdbId });
+    }
+  }
+
+  // 并行批量读取入库时间、上次观看时间、TMDB 评分与用户评价（各 1 次批量查询，缺接口时静默降级）
+  const [copiesList, playbackList, enrichList, feedbackList] = await Promise.all([
+    distinctSeasonIds.length > 0 && repository.listEpisodeCopiesForSeasons
+      ? repository.listEpisodeCopiesForSeasons(distinctSeasonIds).catch(() => [])
+      : Promise.resolve([]),
+    repository.listPlaybackProgress
+      ? repository.listPlaybackProgress(scope.accountId).catch(() => [])
+      : Promise.resolve([]),
+    enrichKeys.length > 0 && repository.listTmdbEnrichments
+      ? repository.listTmdbEnrichments(enrichKeys).catch(() => [])
+      : Promise.resolve([]),
+    repository.listTitleFeedback
+      ? repository.listTitleFeedback(scope.accountId).catch(() => [])
+      : Promise.resolve([]),
+  ]);
+
+  const seasonToTitleKey = new Map<string, string>();
+  for (const state of states) {
+    const kind = state.title.type === "movie" ? "movie" : "tv";
+    seasonToTitleKey.set(state.season.id, `${kind}:${state.title.tmdbId}`);
+  }
+  const latestAddedByKey = new Map<string, string>();
+  for (const copy of copiesList) {
+    if (scope.connectedStorageId && copy.storageId !== scope.connectedStorageId) continue;
+    const tk = seasonToTitleKey.get(copy.trackedSeasonId);
+    if (!tk || !copy.recordedAt) continue;
+    const prev = latestAddedByKey.get(tk);
+    if (!prev || copy.recordedAt > prev) {
+      latestAddedByKey.set(tk, copy.recordedAt);
+    }
+  }
+
+  const latestPlayedByKey = new Map<string, string>();
+  for (const prog of playbackList) {
+    if (!prog.lastPlayedAt) continue;
+    const kind = prog.mediaType === "movie" ? "movie" : "tv";
+    const tk = `${kind}:${prog.tmdbId}`;
+    const prev = latestPlayedByKey.get(tk);
+    if (!prev || prog.lastPlayedAt > prev) {
+      latestPlayedByKey.set(tk, prog.lastPlayedAt);
+    }
+  }
+
+  const tmdbRatingByKey = new Map<string, number>();
+  for (const rec of enrichList) {
+    if (rec.seasonNumber !== 0) continue;
+    const va = rec.titleData?.voteAverage;
+    if (typeof va === "number" && Number.isFinite(va) && va > 0 && va <= 10) {
+      tmdbRatingByKey.set(`${rec.tmdbKind}:${rec.tmdbId}`, Math.round(va * 10) / 10);
+    }
+  }
+
+  const feedbackByKey = new Map<string, TitleFeedbackRating>();
+  for (const fb of feedbackList) {
+    feedbackByKey.set(`${fb.mediaType}:${fb.tmdbId}`, fb.rating);
+  }
+
+  // 并发补齐缺失海报错过的旧片单条目
+  const missingPosterTargets = [...byTitle.entries()].filter(([, states]) => !states[0]!.title.posterPath);
+  const fetchedPosterByTmdb = new Map<number, string | null>();
+  if (missingPosterTargets.length > 0) {
+    await Promise.all(
+      missingPosterTargets.map(async ([tmdbId, states]) => {
+        const type = states[0]!.title.type;
+        const poster =
+          type === "movie"
+            ? (await movieTargetFromTmdbId(tmdbId))?.title.posterPath ?? null
+            : (await seriesTargetFor(tmdbId))?.title.posterPath ?? null;
+        fetchedPosterByTmdb.set(tmdbId, poster);
+      }),
+    );
   }
 
   const entries: LibraryWallEntry[] = [];
   for (const [tmdbId, titleStates] of byTitle) {
     const title = titleStates[0]!.title;
-    let posterPath = title.posterPath ?? null;
-    if (posterPath === null) {
-      // Titles tracked before artwork persistence landed: enrich lazily
-      // (cached 6h); future runs persist the poster with the title itself.
-      // Movies and series resolve through different TMDB endpoints — routing a
-      // movie id through the series resolver 404s, leaving the card blank.
-      posterPath =
-        title.type === "movie"
-          ? (await movieTargetFromTmdbId(tmdbId))?.title.posterPath ?? null
-          : (await seriesTargetFor(tmdbId))?.title.posterPath ?? null;
-    }
-    let obtained = 0;
-    let aired = 0;
-    let total = 0;
-    let anyActive = false;
-    // Group by seasonNumber so a season split across multiple drives is counted once,
-    // with its obtained episodes unioned across drives.
-    const bySeasonNum = new Map<number, typeof titleStates>();
-    for (const state of titleStates) {
-      const list = bySeasonNum.get(state.season.seasonNumber) ?? [];
-      list.push(state);
-      bySeasonNum.set(state.season.seasonNumber, list);
-    }
-    for (const seasonStates of bySeasonNum.values()) {
-      const primary = seasonStates.reduce((best, cur) =>
-        cur.season.latestAiredEpisode > best.season.latestAiredEpisode ? cur : best,
-      );
-      const seasonAired = Math.min(primary.season.latestAiredEpisode, primary.season.totalEpisodes);
-      aired += seasonAired;
-      total += primary.season.totalEpisodes;
-      const obtainedCodes = new Set<string>();
-      for (const s of seasonStates) {
-        for (const ep of s.episodes) {
-          if (ep.obtained) obtainedCodes.add(ep.episodeCode);
-        }
-      }
-      const seasonObtained = obtainedCodes.size;
-      obtained += seasonObtained;
-      const allAiredObtained =
-        primary.season.totalEpisodes > 0 &&
-        primary.season.latestAiredEpisode >= primary.season.totalEpisodes &&
-        seasonObtained >= seasonAired;
-      if (!allAiredObtained && seasonStates.some((s) => s.season.status === "active")) {
-        anyActive = true;
-      }
-    }
+    const posterPath = title.posterPath ?? fetchedPosterByTmdb.get(tmdbId) ?? null;
+    const { seasonCount, obtained, aired, total, anyActive } = summarizeTrackedSeasons(titleStates);
     // An unreleased movie is 预定 (reserved), not 有缺集 — its anchor reads aired=1
     // but it simply hasn't come out yet.
     const unreleased = title.type === "movie" && isMovieUnreleased(title.releaseDate, now);
+    const metaKey = `${title.type === "movie" ? "movie" : "tv"}:${tmdbId}`;
     entries.push({
       tmdbId,
       title: title.title,
+      originalTitle: title.originalTitle ?? null,
       year: title.year,
       type: title.type,
       posterPath,
-      seasonCount: bySeasonNum.size,
+      seasonCount,
       obtainedEpisodes: obtained,
       totalAiredEpisodes: aired,
       totalEpisodes: total,
       releaseDate: title.releaseDate ?? null,
       state: libraryWallState({ obtained, aired, anyActive, unreleased }),
       airing: libraryWallAiring({ anyActive, unreleased }),
+      tmdbRating: tmdbRatingByKey.get(metaKey) ?? null,
+      addedAt: latestAddedByKey.get(metaKey) ?? null,
+      lastPlayedAt: latestPlayedByKey.get(metaKey) ?? null,
+      feedbackRating: feedbackByKey.get(metaKey) ?? null,
     });
   }
   return entries.sort((a, b) => a.title.localeCompare(b.title, "zh-Hans-CN"));
@@ -816,28 +1074,33 @@ export async function getInProgressTitles(storageId?: string): Promise<InProgres
   const active = (await repository.listActiveWorkflowRuns(scope)).filter(
     (snapshot) => snapshot.workflowRun.kind !== "replace_request" && isUserVisibleWorkflowKind(snapshot.workflowRun.kind),
   );
-  const byTmdb = new Map<number, InProgressTitle>();
+  const uniqueTitles: Array<(typeof active)[number]["title"]> = [];
+  const seenTmdb = new Set<number>();
   for (const snapshot of active) {
-    const title = snapshot.title;
-    if (byTmdb.has(title.tmdbId)) {
-      continue;
-    }
-    let posterPath = title.posterPath ?? null;
-    if (posterPath === null) {
-      posterPath =
-        title.type === "movie"
-          ? (await movieTargetFromTmdbId(title.tmdbId))?.title.posterPath ?? null
-          : (await seriesTargetFor(title.tmdbId))?.title.posterPath ?? null;
-    }
-    byTmdb.set(title.tmdbId, {
-      tmdbId: title.tmdbId,
-      title: title.title,
-      year: title.year,
-      type: title.type,
-      posterPath,
-    });
+    if (seenTmdb.has(snapshot.title.tmdbId)) continue;
+    seenTmdb.add(snapshot.title.tmdbId);
+    uniqueTitles.push(snapshot.title);
   }
-  return [...byTmdb.values()];
+  const missingPosterTitles = uniqueTitles.filter((t) => !t.posterPath);
+  const fetchedPosters = new Map<number, string | null>();
+  if (missingPosterTitles.length > 0) {
+    await Promise.all(
+      missingPosterTitles.map(async (title) => {
+        const poster =
+          title.type === "movie"
+            ? (await movieTargetFromTmdbId(title.tmdbId))?.title.posterPath ?? null
+            : (await seriesTargetFor(title.tmdbId))?.title.posterPath ?? null;
+        fetchedPosters.set(title.tmdbId, poster);
+      }),
+    );
+  }
+  return uniqueTitles.map((title) => ({
+    tmdbId: title.tmdbId,
+    title: title.title,
+    year: title.year,
+    type: title.type,
+    posterPath: title.posterPath ?? fetchedPosters.get(title.tmdbId) ?? null,
+  }));
 }
 
 /** Get count of each media type in the library. */

@@ -41,9 +41,51 @@ import { createPlaybackExecutorForStorage } from "./workflow-runtime";
 const PROXY_CONNECT_TIMEOUT_MS = 25_000;
 const SUBTITLE_FETCH_TIMEOUT_MS = 15_000;
 const MAX_PROXY_REDIRECT_HOPS = 5;
+/** 同一字节偏移上发生上游 CDN 中途断流/截断时的最大断点续传次数。 */
+const MAX_STREAM_RETRIES_PER_OFFSET = 2;
+/** 单次流响应累计允许的最大断点续传次数（防异常 CDN 无限重连）。 */
+const MAX_TOTAL_STREAM_RETRIES = 12;
 /** Upper bound per upstream sub-range request (16 MiB). Keeps Quark & UC CDNs in
  *  their unthrottled fast lane (~7–10 MB/s vs ~100 KB/s on open-ended ranges). */
 export const DEFAULT_PROXY_CHUNK_BYTES = 16 * 1024 * 1024;
+
+const RETRYABLE_STREAM_ERROR_CODES = new Set([
+  "UND_ERR_RES_CONTENT_LENGTH_MISMATCH",
+  "UND_ERR_SOCKET",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ERR_STREAM_PREMATURE_CLOSE",
+]);
+
+/** 判断上游媒体流读取异常是否属于 CDN 偶发提前断流（可从精确字节偏移安全续传）。 */
+export function isRetryableUpstreamStreamError(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let cur: unknown = error;
+  for (let depth = 0; depth < 6 && cur !== null && cur !== undefined && !seen.has(cur); depth += 1) {
+    seen.add(cur);
+    if (typeof cur === "object") {
+      const rec = cur as { code?: unknown; name?: unknown; message?: unknown; cause?: unknown };
+      if (typeof rec.code === "string" && RETRYABLE_STREAM_ERROR_CODES.has(rec.code)) {
+        return true;
+      }
+      if (rec.name === "ResponseContentLengthMismatchError") {
+        return true;
+      }
+      if (cur instanceof TypeError && rec.message === "terminated") {
+        // undici 在底层 socket 断开 / content-length 不匹配时常包一层 TypeError("terminated")
+        if (rec.cause === undefined) return true;
+      }
+      cur = rec.cause;
+      continue;
+    }
+    break;
+  }
+  return false;
+}
 
 const UNSAFE_INLINE_CONTENT_TYPE_RE =
   /^(?:text\/html|application\/xhtml\+xml|image\/svg\+xml|text\/javascript|application\/javascript|application\/ecmascript|text\/xml|application\/xml)\b/i;
@@ -648,7 +690,10 @@ export async function streamProxiedDownload(input: {
         firstContentRange.end - firstContentRange.start + 1,
         totalResponseBytes,
       );
+      let cursor = firstContentRange.start;
       let nextByte = firstContentRange.start + currentChunkRemaining;
+      let retriesLeftAtCursor = MAX_STREAM_RETRIES_PER_OFFSET;
+      let totalRetries = 0;
       let cancelled = false;
 
       const closeCurrentChunk = async (abortReason?: unknown) => {
@@ -759,7 +804,28 @@ export async function streamProxiedDownload(input: {
                 }
               }
               const reader = currentReader!;
-              const { done, value } = await reader.read();
+              let readResult: ReadableStreamReadResult<Uint8Array>;
+              try {
+                readResult = await reader.read();
+              } catch (readError) {
+                if (
+                  !cancelled &&
+                  !streamAbort.signal.aborted &&
+                  cursor <= clientEnd &&
+                  retriesLeftAtCursor > 0 &&
+                  totalRetries < MAX_TOTAL_STREAM_RETRIES &&
+                  isRetryableUpstreamStreamError(readError)
+                ) {
+                  retriesLeftAtCursor -= 1;
+                  totalRetries += 1;
+                  await closeCurrentChunk(readError);
+                  nextByte = cursor;
+                  currentChunkRemaining = 0;
+                  continue;
+                }
+                throw readError;
+              }
+              const { done, value } = readResult;
               if (done) {
                 const leftover = currentChunkRemaining;
                 if (leftover > 0) {
@@ -770,6 +836,18 @@ export async function streamProxiedDownload(input: {
                 currentReader = null;
                 currentController = null;
                 if (leftover > 0) {
+                  if (
+                    !cancelled &&
+                    !streamAbort.signal.aborted &&
+                    cursor <= clientEnd &&
+                    retriesLeftAtCursor > 0 &&
+                    totalRetries < MAX_TOTAL_STREAM_RETRIES
+                  ) {
+                    retriesLeftAtCursor -= 1;
+                    totalRetries += 1;
+                    nextByte = cursor;
+                    continue;
+                  }
                   throw new Error("VIRTUAL_EMBY_PROXY: upstream CDN truncated sub-range before Content-Range end");
                 }
                 if (nextByte > clientEnd) {
@@ -786,6 +864,8 @@ export async function streamProxiedDownload(input: {
                 throw new Error("VIRTUAL_EMBY_PROXY: upstream CDN exceeded declared sub-range length");
               }
               currentChunkRemaining -= value.byteLength;
+              cursor += value.byteLength;
+              retriesLeftAtCursor = MAX_STREAM_RETRIES_PER_OFFSET;
               streamController.enqueue(value);
               return;
             }
@@ -833,28 +913,135 @@ export async function streamProxiedDownload(input: {
 
   // Standard single-response zero-buffering passthrough stream (small bounded ranges,
   // suffix/multi-ranges, or upstreams returning 200 without Content-Range).
-  const reader = initialBody.getReader();
+  // 若响应是标准 206 单段 Content-Range，中途遇到 CDN 提前断流（如 UND_ERR_RES_CONTENT_LENGTH_MISMATCH）
+  // 同样从精确已发字节偏移自动断点续传，避免小 Range 探测/播放转圈。
+  const passthroughCr =
+    upstream.status === 206 ? parseContentRangeHeader(upstream.headers.get("content-range")) : null;
+  const passthroughEtag = upstream.headers.get("etag")?.trim() || null;
+  let ptReader: ReadableStreamDefaultReader<Uint8Array> | null = initialBody.getReader();
+  let ptController: AbortController | null = controller;
+  let ptCleanup: (() => void) | null = cleanup;
+  let ptCursor = passthroughCr?.start ?? 0;
+  const ptEnd = passthroughCr?.end ?? -1;
+  const ptTotal = passthroughCr?.total ?? -1;
+  let ptRetriesLeft = MAX_STREAM_RETRIES_PER_OFFSET;
+  let ptTotalRetries = 0;
+  let ptCancelled = false;
+
+  const closePt = async (reason?: unknown) => {
+    const r = ptReader;
+    const c = ptController;
+    const fn = ptCleanup;
+    ptReader = null;
+    ptController = null;
+    ptCleanup = null;
+    if (reason !== undefined) c?.abort(reason);
+    fn?.();
+    if (r) await r.cancel(reason).catch(() => undefined);
+  };
+
+  const reopenPtFromCursor = async (): Promise<void> => {
+    const resumeRange = `bytes=${ptCursor}-${ptEnd}`;
+    const deadline = Date.now() + PROXY_CONNECT_TIMEOUT_MS;
+    const resumed = await fetchWithSelfHeal(activeLink, resumeRange, deadline, false, input.signal);
+    activeLink = resumed.link;
+    const nextCr =
+      resumed.upstream.status === 206
+        ? parseContentRangeHeader(resumed.upstream.headers.get("content-range"))
+        : null;
+    const nextEtag = resumed.upstream.headers.get("etag")?.trim() || null;
+    if (
+      ptCancelled ||
+      !resumed.upstream.body ||
+      !nextCr ||
+      nextCr.start !== ptCursor ||
+      nextCr.end !== ptEnd ||
+      nextCr.total !== ptTotal ||
+      passthroughEtag !== nextEtag
+    ) {
+      await resumed.upstream.body?.cancel().catch(() => undefined);
+      resumed.controller.abort();
+      resumed.cleanup();
+      throw new Error(`VIRTUAL_EMBY_PROXY: failed to resume sub-range ${resumeRange}`);
+    }
+    ptReader = resumed.upstream.body.getReader();
+    ptController = resumed.controller;
+    ptCleanup = resumed.cleanup;
+  };
+
   const passthrough = new ReadableStream<Uint8Array>({
     async pull(streamController) {
       try {
-        const { done, value } = await reader.read();
-        if (done) {
-          cleanup();
-          streamController.close();
+        while (true) {
+          if (ptCancelled) return;
+          if (!ptReader) {
+            await reopenPtFromCursor();
+            if (ptCancelled) {
+              await closePt("cancelled");
+              return;
+            }
+          }
+          const reader = ptReader!;
+          let readRes: ReadableStreamReadResult<Uint8Array>;
+          try {
+            readRes = await reader.read();
+          } catch (readError) {
+            if (
+              !ptCancelled &&
+              !input.signal?.aborted &&
+              passthroughCr !== null &&
+              ptCursor <= ptEnd &&
+              ptRetriesLeft > 0 &&
+              ptTotalRetries < MAX_TOTAL_STREAM_RETRIES &&
+              isRetryableUpstreamStreamError(readError)
+            ) {
+              ptRetriesLeft -= 1;
+              ptTotalRetries += 1;
+              await closePt(readError);
+              continue;
+            }
+            throw readError;
+          }
+          const { done, value } = readRes;
+          if (done) {
+            await closePt();
+            if (
+              !ptCancelled &&
+              !input.signal?.aborted &&
+              passthroughCr !== null &&
+              ptCursor <= ptEnd &&
+              ptRetriesLeft > 0 &&
+              ptTotalRetries < MAX_TOTAL_STREAM_RETRIES
+            ) {
+              ptRetriesLeft -= 1;
+              ptTotalRetries += 1;
+              continue;
+            }
+            streamController.close();
+            return;
+          }
+          if (!value || value.byteLength === 0) continue;
+          if (passthroughCr !== null) {
+            const remaining = ptEnd - ptCursor + 1;
+            if (value.byteLength > remaining) {
+              throw new Error("VIRTUAL_EMBY_PROXY: upstream CDN exceeded declared Content-Range");
+            }
+            ptCursor += value.byteLength;
+            ptRetriesLeft = MAX_STREAM_RETRIES_PER_OFFSET;
+          }
+          streamController.enqueue(value);
           return;
         }
-        streamController.enqueue(value);
       } catch (error) {
-        controller.abort(error);
-        await reader.cancel(error).catch(() => undefined);
-        cleanup();
-        streamController.error(error);
+        await closePt(error);
+        if (!ptCancelled) {
+          streamController.error(error);
+        }
       }
     },
     async cancel(reason) {
-      controller.abort(reason);
-      cleanup();
-      await reader.cancel(reason).catch(() => undefined);
+      ptCancelled = true;
+      await closePt(reason);
     },
   });
 

@@ -1,7 +1,8 @@
 "use client";
 
-import { Search } from "lucide-react";
+import { Search, X } from "lucide-react";
 import { useRouter } from "next/navigation";
+import { lastQueryKey } from "@media-track/workflow/scope";
 
 /**
  * The search box. Submitting used to be a NATIVE `<form action>` GET — which is a
@@ -20,6 +21,17 @@ export function SearchForm({
   defaultQuery?: string;
 }) {
   const router = useRouter();
+  const hasQuery = defaultQuery.trim().length > 0;
+
+  const clearSearch = () => {
+    try {
+      window.sessionStorage.removeItem(lastQueryKey(basePath));
+    } catch {
+      // ignore
+    }
+    router.push(basePath);
+  };
+
   return (
     <form
       className="search-form"
@@ -27,7 +39,11 @@ export function SearchForm({
       action={basePath}
       onSubmit={(event) => {
         event.preventDefault();
-        const value = String(new FormData(event.currentTarget).get("q") ?? "");
+        const value = String(new FormData(event.currentTarget).get("q") ?? "").trim();
+        if (!value) {
+          clearSearch();
+          return;
+        }
         router.push(`${basePath}?tab=search&q=${encodeURIComponent(value)}`);
       }}
     >
@@ -44,6 +60,17 @@ export function SearchForm({
           placeholder="片名 / 剧名，也可以描述剧情"
           defaultValue={defaultQuery}
         />
+        {hasQuery ? (
+          <button
+            type="button"
+            className="search-clear-btn"
+            aria-label="清空搜索并返回发现页"
+            title="清空并返回发现页"
+            onClick={clearSearch}
+          >
+            <X size={15} aria-hidden />
+          </button>
+        ) : null}
       </label>
       <button className="primary-button" type="submit">
         <Search size={16} aria-hidden />

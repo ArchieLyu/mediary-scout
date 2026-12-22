@@ -582,6 +582,30 @@ export interface PlaybackProgress {
   lastPlayedAt: string;
 }
 
+/** Netflix 风格四档观影评价。 */
+export type TitleFeedbackRating = "love" | "like" | "meh" | "dislike";
+export type TitleFeedbackCategory = "movie" | "tv" | "anime";
+
+export function isTitleFeedbackRating(value: unknown): value is TitleFeedbackRating {
+  return value === "love" || value === "like" || value === "meh" || value === "dislike";
+}
+
+/** 单条作品的显式「看过」反馈（按账号 + TMDB 基础命名空间 movie/tv + tmdbId 唯一）。 */
+export interface TitleFeedback {
+  accountId: string;
+  tmdbId: number;
+  mediaType: "movie" | "tv";
+  category: TitleFeedbackCategory;
+  rating: TitleFeedbackRating;
+  title: string;
+  year: number | null;
+  posterPath: string | null;
+  genreIds: number[];
+  originalLanguage: string | null;
+  ratedAt: string;
+  updatedAt: string;
+}
+
 export type LocalSubtitleSource = "assrt" | "upload";
 export type LocalSubtitleExt = "srt" | "ass" | "ssa" | "vtt" | "sup";
 export type LocalSubtitleCodec = "subrip" | "ass" | "ssa" | "vtt" | "pgssub";

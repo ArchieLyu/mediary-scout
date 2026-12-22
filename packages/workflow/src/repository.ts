@@ -19,6 +19,9 @@ import {
   type NotificationEvent,
   type PlaybackProgress,
   type ResourceSnapshot,
+  type TitleFeedback,
+  type TitleFeedbackCategory,
+  type TitleFeedbackRating,
   type TmdbEnrichmentKind,
   type TmdbEnrichmentMeta,
   type TmdbEnrichmentRecord,
@@ -537,6 +540,22 @@ export interface WorkflowRepository extends DeadLinkStore, AgentMemoryStore, Use
     accountId: string,
     filter?: { tmdbId?: number; mediaType?: MediaType },
   ): Promise<PlaybackProgress[]>;
+  /** 新增或更新账号下某部作品的「看过」反馈（love / like / meh / dislike）。 */
+  upsertTitleFeedback?(entry: TitleFeedback): Promise<void>;
+  /** 删除账号下某部作品的「看过」反馈，返回是否实际删除了记录。 */
+  deleteTitleFeedback?(input: {
+    accountId: string;
+    mediaType: "movie" | "tv";
+    tmdbId: number;
+  }): Promise<boolean>;
+  /** 读取账号下某部作品的「看过」反馈，未标记返回 null。 */
+  getTitleFeedback?(input: {
+    accountId: string;
+    mediaType: "movie" | "tv";
+    tmdbId: number;
+  }): Promise<TitleFeedback | null>;
+  /** 读取账号下全部「看过」反馈（按更新时间倒序）。 */
+  listTitleFeedback?(accountId: string): Promise<TitleFeedback[]>;
   /** Persist a local-volume external subtitle row, deduplicated by `(accountId, tmdbId, mediaType, seasonNumber, episodeCode, sha256)`.
    *  When `options.maxPerEpisode` is provided, rejects inserts that would exceed the per-episode cap atomically. */
   upsertLocalSubtitle?(
@@ -600,6 +619,7 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
   private readonly driveSpaceCache = new Map<string, DriveSpaceCacheEntry>();
   private readonly episodeCopies = new Map<string, EpisodeCopy>();
   private readonly playbackProgress = new Map<string, PlaybackProgress>();
+  private readonly titleFeedback = new Map<string, TitleFeedback>();
   private readonly localSubtitles = new Map<string, LocalSubtitle>();
   private readonly tmdbEnrichments = new Map<string, TmdbEnrichmentRecord>();
 
@@ -980,7 +1000,26 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
     let inserted = 0;
     for (const copy of copies) {
       const key = this.episodeCopyKey(copy.trackedSeasonId, copy.episodeCode, copy.storageId);
-      if (this.episodeCopies.has(key)) continue;
+      const existing = this.episodeCopies.get(key);
+      if (existing) {
+        const canRepairEmpty =
+          existing.fileStatus !== "missing_on_drive" &&
+          existing.fileIds.length === 0 &&
+          copy.fileIds.length > 0;
+        if (!canRepairEmpty) continue;
+        const next = this.normalizeEpisodeCopy(
+          {
+            ...copy,
+            sizeBytes: copy.sizeBytes ?? existing.sizeBytes,
+            quality: copy.quality ?? existing.quality,
+          },
+          existing.fileStatus,
+          copy.verifiedAt,
+        );
+        this.episodeCopies.set(key, next);
+        inserted += 1;
+        continue;
+      }
       const next = this.normalizeEpisodeCopy(copy, copy.fileStatus, copy.verifiedAt);
       this.episodeCopies.set(key, next);
       inserted += 1;
@@ -1109,6 +1148,49 @@ export class InMemoryWorkflowRepository implements WorkflowRepository {
       })
       .sort((a, b) => b.lastPlayedAt.localeCompare(a.lastPlayedAt))
       .map((entry) => ({ ...entry }));
+  }
+
+  async upsertTitleFeedback(entry: TitleFeedback): Promise<void> {
+    const key = titleFeedbackKey(entry);
+    const existing = this.titleFeedback.get(key);
+    this.titleFeedback.set(key, {
+      accountId: entry.accountId,
+      tmdbId: Math.trunc(entry.tmdbId),
+      mediaType: entry.mediaType,
+      category: entry.category,
+      rating: entry.rating,
+      title: entry.title,
+      year: entry.year,
+      posterPath: entry.posterPath,
+      genreIds: [...entry.genreIds],
+      originalLanguage: entry.originalLanguage,
+      ratedAt: existing?.ratedAt ?? entry.ratedAt,
+      updatedAt: entry.updatedAt,
+    });
+  }
+
+  async deleteTitleFeedback(input: {
+    accountId: string;
+    mediaType: "movie" | "tv";
+    tmdbId: number;
+  }): Promise<boolean> {
+    return this.titleFeedback.delete(titleFeedbackKey(input));
+  }
+
+  async getTitleFeedback(input: {
+    accountId: string;
+    mediaType: "movie" | "tv";
+    tmdbId: number;
+  }): Promise<TitleFeedback | null> {
+    const found = this.titleFeedback.get(titleFeedbackKey(input));
+    return found ? { ...found, genreIds: [...found.genreIds] } : null;
+  }
+
+  async listTitleFeedback(accountId: string): Promise<TitleFeedback[]> {
+    return [...this.titleFeedback.values()]
+      .filter((entry) => entry.accountId === accountId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map((entry) => ({ ...entry, genreIds: [...entry.genreIds] }));
   }
 
   async upsertLocalSubtitle(
@@ -2802,6 +2884,14 @@ function playbackProgressKey(input: {
   episodeNumber: number;
 }): string {
   return `${input.accountId}\u0000${Math.trunc(input.tmdbId)}\u0000${input.mediaType}\u0000${Math.trunc(input.seasonNumber)}\u0000${Math.trunc(input.episodeNumber)}`;
+}
+
+function titleFeedbackKey(input: {
+  accountId: string;
+  mediaType: "movie" | "tv";
+  tmdbId: number;
+}): string {
+  return `${input.accountId}\u0000${input.mediaType}\u0000${Math.trunc(input.tmdbId)}`;
 }
 
 function tmdbEnrichmentKey(input: {

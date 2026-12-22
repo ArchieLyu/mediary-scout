@@ -8,24 +8,28 @@ import { AcquireProgressBadge } from "../components/acquire-progress-badge";
 import { DemoSessionLibrary } from "../components/demo-session-library";
 import { LibraryQuickFind } from "../components/library-quick-find";
 import { RememberQuery } from "../components/search-memory";
+import { SearchBackButton } from "../components/search-back-button";
 import { SearchForm } from "../components/search-form";
 import { SeasonRequestMenu } from "../components/season-request-menu";
 import { TrendingRow } from "../components/trending-row";
+import type { TrackedBadgeInfo } from "../components/discover-hub";
+import { ratingItemKey } from "../lib/discover-catalog";
+import { libraryWallState, summarizeTrackedSeasons } from "../lib/title-aggregate";
+import { isMovieUnreleased, showHref } from "@media-track/workflow";
 import { ConnectNoticeBanner } from "../components/connect-notice-banner";
 import { GitHubNameplate } from "../components/github-nameplate";
 import type { TrendingKind } from "../lib/trending";
 import { getSearchView } from "../lib/search-page";
 import { tmdbImageUrl } from "../lib/tmdb-image-url";
+import { PosterImage } from "../components/poster-image";
 import { getInProgressTitles, getLibraryWall } from "../lib/title-hub";
 import {
   ensureDemoSeeded,
   getActiveWorkspaceScope,
-  getRegisteredDriveCount,
   getWorkflowRepository,
 } from "../lib/workflow-runtime";
 import { resolveConnectNoticeConditions } from "../lib/connect-notice-server";
 import { shouldShowConnectNotice } from "../lib/connect-notice";
-import { showHref } from "@media-track/workflow";
 import type { SearchCandidateCard, TrackedSeasonState } from "@media-track/workflow";
 
 /** Workspace base path: "/" is the account's primary drive, "/w/<id>" a
@@ -88,13 +92,13 @@ async function HomeSurface({
   const mediaType = stringParam(params.type) || "all";
   const filter = stringParam(params.filter) || "all";
   const trendingParam = stringParam(params.trending);
+  const hasTrendingParam = trendingParam === "movie" || trendingParam === "tv" || trendingParam === "anime";
   const activeTrending: TrendingKind =
     trendingParam === "tv" ? "tv" : trendingParam === "anime" ? "anime" : "movie";
   // Tree model: keep searches inside the ACTIVE workspace so an acquisition lands
   // on the drive you're viewing — not silently on the primary drive. Root route
   // (no storageId) posts to "/" as before.
   const basePath = workspaceBasePath(storageId);
-  const driveCount = await getRegisteredDriveCount();
 
   // Connect notice: only on the root home page (no storageId), only on search tab
   const connectConditions = await resolveConnectNoticeConditions();
@@ -112,23 +116,15 @@ async function HomeSurface({
         {activeTab === "search" ? (
           <section className="search-surface">
             <RememberQuery query={query} basePath={basePath} />
-            <div className="search-hero">
-              <div>
-                <h1>搜索</h1>
-                <p>找到目标后发起获取，后台会处理资源判断、转存和验证。</p>
-              </div>
+            <div className="search-sticky-bar">
               <SearchForm basePath={basePath} defaultQuery={query} />
             </div>
-            {driveCount >= 2 ? (
-              <p className="panel-note" style={{ marginTop: -4, marginBottom: 4 }}>
-                搜索与获取按网盘隔离 —— 想为某块盘获取资源，请切到该盘后在它的搜索页操作。
-              </p>
-            ) : null}
             <Suspense key={`search-${query}`} fallback={<SearchResultsSkeleton />}>
               <SearchResults
                 query={query}
                 storageId={storageId}
                 activeTrending={activeTrending}
+                hasTrendingParam={hasTrendingParam}
                 basePath={basePath}
               />
             </Suspense>
@@ -151,23 +147,30 @@ async function SearchResults({
   query,
   storageId,
   activeTrending,
+  hasTrendingParam,
   basePath,
 }: {
   query: string;
   storageId?: string | undefined;
   activeTrending: TrendingKind;
+  hasTrendingParam: boolean;
   basePath: string;
 }) {
-  const searchView = await getSearchView(query, storageId);
-  // Library awareness on results: a tracked title shows WHICH seasons are
-  // obtained and routes to the same title page as the library — search must
-  // anticipate re-searching something already obtained. Scoped to the active
-  // workspace (drive), so "已获取" reflects THIS drive.
   const repository = getWorkflowRepository();
-  await ensureDemoSeeded(repository);
-  const scope = await getActiveWorkspaceScope(storageId);
+  const [searchView, , scope, inProgress] = await Promise.all([
+    getSearchView(query, storageId),
+    ensureDemoSeeded(repository),
+    getActiveWorkspaceScope(storageId),
+    getInProgressTitles(storageId),
+  ]);
+  const allTrackedStates = await repository.listTrackedSeasonStates(scope);
   const trackedByTmdbId = new Map<number, TrackedSeasonState[]>();
-  for (const state of await repository.listTrackedSeasonStates(scope)) {
+  const allByKey = new Map<string, TrackedSeasonState[]>();
+  for (const state of allTrackedStates) {
+    const k = ratingItemKey(state.title.type, state.title.tmdbId);
+    const allList = allByKey.get(k) ?? [];
+    allList.push(state);
+    allByKey.set(k, allList);
     // Season-awareness covers anything tracked with seasons — TV AND anime
     // (anime is a TV-shaped title routed to its own library). Only movies, which
     // have no season menu, are excluded. (Was `!== "tv"`, which wrongly hid every
@@ -180,23 +183,40 @@ async function SearchResults({
     trackedByTmdbId.set(state.title.tmdbId, list);
   }
 
-  // Search results auto-update like the library: while ANY acquisition is in
-  // flight, mount the poller so the card flips 已请求 → 已获取 the moment the run
-  // finishes, with no manual refresh. (Previously only the library mounted it,
-  // so a result acquired from search stayed stuck on 已请求.)
-  const inProgress = await getInProgressTitles(storageId);
+  // 复用到发现页海报卡的「已入库 / 追更中 / 有缺集 / 已预定」角标（零额外查库）
+  const trackedMap: Record<string, TrackedBadgeInfo> = {};
+  if (searchView.state === "empty" && allByKey.size > 0) {
+    const nowIso = new Date().toISOString();
+    for (const [k, group] of allByKey) {
+      const title = group[0]!.title;
+      const { obtained, aired, anyActive } = summarizeTrackedSeasons(group);
+      const unreleased = title.type === "movie" && isMovieUnreleased(title.releaseDate, nowIso);
+      trackedMap[k] = {
+        state: libraryWallState({ obtained, aired, anyActive, unreleased }),
+        mediaType: title.type,
+      };
+    }
+  }
+
   const inProgressIds = new Set(inProgress.map((title) => title.tmdbId));
 
   return (
     <>
       {inProgress.length > 0 ? <AcquiringPoller /> : null}
       {searchView.state === "empty" ? (
-        <TrendingRow activeKind={activeTrending} basePath={basePath} />
+        <TrendingRow
+          activeKind={activeTrending}
+          hasTrendingParam={hasTrendingParam}
+          basePath={basePath}
+          storageId={storageId}
+          trackedMap={trackedMap}
+        />
       ) : searchView.state === "provider_error" ? (
         // Every TMDB access (direct + proxy) is unreachable from this deployment —
         // a GFW-blocked network without a proxy (issue #134). Degrade with
         // actionable guidance instead of letting the server component 500.
         <section className="search-results" aria-label="搜索结果">
+          <SearchBackButton basePath={basePath} />
           <div className="quiet-state compact" role="alert">
             <TriangleAlert size={22} aria-hidden />
             <strong>搜索暂时不可用：连不上元数据服务（TMDB）</strong>
@@ -217,6 +237,7 @@ async function SearchResults({
         </section>
       ) : (
         <section className="search-results" aria-label="搜索结果">
+          <SearchBackButton basePath={basePath} />
           <div className="section-heading">
             <div>
               <h2>结果</h2>
@@ -363,8 +384,12 @@ function CandidateCard({
     <article className="candidate-card">
       <Link className="candidate-poster" href={showHref(candidate.tmdbId, "search", storageId, candidate.mediaType)} aria-hidden tabIndex={-1}>
         {posterSrc ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img src={posterSrc} alt="" loading="lazy" />
+          <PosterImage
+            src={posterSrc}
+            alt=""
+            loading="lazy"
+            fallback={<span>{candidate.title.slice(0, 4)}</span>}
+          />
         ) : (
           <span>{candidate.title.slice(0, 4)}</span>
         )}

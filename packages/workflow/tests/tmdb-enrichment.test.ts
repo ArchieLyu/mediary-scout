@@ -144,6 +144,82 @@ describe("TmdbMetadataProvider cinema enrichment parsers", () => {
     ]);
     expect(calls).toHaveLength(3);
   });
+
+  it("falls back to TV aggregate_credits for directors, writers (incl. Series Composition), and cast", async () => {
+    const calls: string[] = [];
+    const provider = new TmdbMetadataProvider({
+      readToken: "test-token",
+      fetchJson: async (url) => {
+        calls.push(url);
+        return {
+          id: 209867,
+          status: "Returning Series",
+          created_by: [{ id: 10, name: "主创甲", profile_path: "/c10.jpg" }],
+          credits: { crew: [], cast: [] },
+          aggregate_credits: {
+            crew: [
+              {
+                id: 10,
+                name: "主创甲",
+                profile_path: "/c10.jpg",
+                total_episode_count: 28,
+                jobs: [{ job: "Director", episode_count: 28 }],
+              },
+              {
+                id: 20,
+                name: "斋藤圭一郎",
+                profile_path: "/d20.jpg",
+                total_episode_count: 28,
+                jobs: [{ job: "Series Director", episode_count: 28 }],
+              },
+              {
+                id: 21,
+                name: "客座导演",
+                profile_path: null,
+                total_episode_count: 1,
+                jobs: [{ job: "Director", episode_count: 1 }],
+              },
+              {
+                id: 30,
+                name: "铃木智寻",
+                profile_path: "/w30.jpg",
+                total_episode_count: 28,
+                jobs: [{ job: "Series Composition", episode_count: 28 }],
+              },
+              {
+                id: 31,
+                name: "单集编剧",
+                profile_path: null,
+                total_episode_count: 4,
+                jobs: [{ job: "Teleplay", episode_count: 4 }],
+              },
+            ],
+            cast: [
+              {
+                id: 100,
+                name: "种崎敦美",
+                profile_path: "/a100.jpg",
+                order: 0,
+                total_episode_count: 28,
+                roles: [{ character: "芙莉莲", episode_count: 28 }],
+              },
+            ],
+          },
+        };
+      },
+    });
+
+    const tv = await provider.getTvEnrichment(209867);
+    expect(calls[0]).toContain("append_to_response=credits%2Caggregate_credits");
+    expect(tv.people.map((p) => `${p.type}:${p.role}:${p.name}`)).toEqual([
+      "Director:主创:主创甲",
+      "Director:导演:斋藤圭一郎",
+      "Director:导演:客座导演",
+      "Writer:编剧:铃木智寻",
+      "Writer:编剧:单集编剧",
+      "Actor:芙莉莲:种崎敦美",
+    ]);
+  });
 });
 
 describe("tmdb_enrichment_cache persistence, coordinator coalescing, and progressive library warming", () => {

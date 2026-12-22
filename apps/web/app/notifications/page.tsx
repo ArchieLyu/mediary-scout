@@ -23,6 +23,7 @@ import { NotificationsSeenMarker } from "../../components/notifications-seen-mar
 import { DemoSessionNotifications } from "../../components/demo-session-notifications";
 import { AppSidebar } from "../../components/app-sidebar";
 import { GitHubNameplate } from "../../components/github-nameplate";
+import { PosterImage } from "../../components/poster-image";
 import { tmdbImageUrl } from "../../lib/tmdb-image-url";
 import {
   ensureDemoSeeded,
@@ -100,7 +101,10 @@ async function NotificationsSurface({ searchParams }: { searchParams: Promise<{ 
         </div>
         <DemoSessionNotifications />
         <Suspense fallback={<FeedSkeleton />}>
-          <NotificationFeed connectedStorageId={workspace.connectedStorageId} />
+          <NotificationFeed
+            connectedStorageId={workspace.connectedStorageId}
+            activeStorageId={workspace.activeStorageId}
+          />
         </Suspense>
         <GitHubNameplate />
       </main>
@@ -108,26 +112,33 @@ async function NotificationsSurface({ searchParams }: { searchParams: Promise<{ 
   );
 }
 
-async function NotificationFeed({ connectedStorageId }: { connectedStorageId: string | null }) {
+async function NotificationFeed({
+  connectedStorageId,
+  activeStorageId,
+}: {
+  connectedStorageId: string | null;
+  activeStorageId?: string | undefined;
+}) {
   // SQLite reads + "today/yesterday" labels are request-time work; declare it
   // so the PPR shell stays static and this hole streams per request.
   await connection();
   const repository = getWorkflowRepository();
   const accountId = await getCurrentAccountId();
   await ensureDemoSeeded(repository);
-  const notifications = await repository.listNotifications({
-    limit: 100,
-    accountId,
-    connectedStorageId,
-    // Only the last 7 days — old notifications shouldn't pile up forever.
-    since: notificationWindowSince(),
-  });
-
-  // Poster backfill: older notifications predate report.posterPath. Source the
-  // poster from the still-tracked title (by tmdbId, then name) so cards show a
-  // real poster instead of nothing.
-  const trackedStates = await repository.listTrackedSeasonStates({ accountId, connectedStorageId });
-  const storages = await repository.listConnectedStorages(accountId);
+  const [notifications, trackedStates, storages] = await Promise.all([
+    repository.listNotifications({
+      limit: 100,
+      accountId,
+      connectedStorageId,
+      // Only the last 7 days — old notifications shouldn't pile up forever.
+      since: notificationWindowSince(),
+    }),
+    // Poster backfill: older notifications predate report.posterPath. Source the
+    // poster from the still-tracked title (by tmdbId, then name) so cards show a
+    // real poster instead of nothing.
+    repository.listTrackedSeasonStates({ accountId, connectedStorageId }),
+    repository.listConnectedStorages(accountId),
+  ]);
   const driveLabelById = new Map<string, string>();
   for (const s of storages) {
     const nickname = s.label?.trim();
@@ -138,7 +149,12 @@ async function NotificationFeed({ connectedStorageId }: { connectedStorageId: st
   }
   const posterByTmdb = new Map<number, string>();
   const posterByName = new Map<string, string>();
+  const trackedRefByName = new Map<string, { tmdbId: number; mediaType: "movie" | "tv" | "anime" }>();
   for (const state of trackedStates) {
+    trackedRefByName.set(state.title.title, {
+      tmdbId: state.title.tmdbId,
+      mediaType: state.title.type,
+    });
     if (state.title.posterPath) {
       posterByTmdb.set(state.title.tmdbId, state.title.posterPath);
       posterByName.set(state.title.title, state.title.posterPath);
@@ -149,6 +165,26 @@ async function NotificationFeed({ connectedStorageId }: { connectedStorageId: st
     (report.tmdbId != null ? posterByTmdb.get(report.tmdbId) : undefined) ??
     posterByName.get(report.titleName) ??
     null;
+
+  const resolveDetailHref = (notification: NotificationEvent): string | null => {
+    const report = notification.report;
+    if (!report) return null;
+    const fallbackRef = trackedRefByName.get(report.titleName);
+    const tmdbId =
+      typeof report.tmdbId === "number" && Number.isInteger(report.tmdbId) && report.tmdbId > 0
+        ? report.tmdbId
+        : fallbackRef?.tmdbId ?? null;
+    if (tmdbId === null) return null;
+    const mediaType = report.mediaType ?? fallbackRef?.mediaType;
+    let href = `/show/${tmdbId}?from=notifications`;
+    if (activeStorageId) {
+      href += `&w=${encodeURIComponent(activeStorageId)}`;
+    }
+    if (mediaType === "movie" || mediaType === "tv" || mediaType === "anime") {
+      href += `&t=${mediaType}`;
+    }
+    return href;
+  };
 
   if (notifications.length === 0) {
     return (
@@ -172,11 +208,19 @@ async function NotificationFeed({ connectedStorageId }: { connectedStorageId: st
           <div className="feed-cards">
             {day.blocks.map((block) =>
               block.type === "routine" ? (
-                <RoutineCard key={block.id} items={block.items} time={block.time} />
+                <RoutineCard
+                  key={block.id}
+                  items={block.items}
+                  time={block.time}
+                  hrefById={Object.fromEntries(
+                    block.items.map((item) => [item.id, resolveDetailHref(item)]),
+                  )}
+                />
               ) : (
                 <NotificationCard
                   key={block.id}
                   notification={block.notification}
+                  detailHref={resolveDetailHref(block.notification)}
                   fallbackPoster={
                     block.notification.report ? fallbackPoster(block.notification.report) : null
                   }
@@ -198,10 +242,12 @@ async function NotificationFeed({ connectedStorageId }: { connectedStorageId: st
 /** One acquisition/tracking event — its own separated card. */
 function NotificationCard({
   notification,
+  detailHref = null,
   fallbackPoster = null,
   fallbackDriveLabel = null,
 }: {
   notification: NotificationEvent;
+  detailHref?: string | null;
   fallbackPoster?: string | null;
   fallbackDriveLabel?: string | null;
 }) {
@@ -271,17 +317,27 @@ function NotificationCard({
   const posterUrl = tmdbImageUrl(posterPath, "w342");
 
   return (
-    <article className={`feed-card${posterUrl ? " has-poster" : ""}`} data-created-at={notification.createdAt}>
+    <article
+      className={`feed-card${posterUrl ? " has-poster" : ""}${detailHref ? " is-clickable" : ""}`}
+      data-created-at={notification.createdAt}
+    >
       {posterUrl ? (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img className="feed-poster" src={posterUrl} alt="" loading="lazy" />
+        <PosterImage className="feed-poster" src={posterUrl} alt="" loading="lazy" />
       ) : null}
       <div className="feed-card-body">
       <div className="feed-card-head">
         <span className={`feed-icon tone-${icon.tone}`}>
           <KindIcon size={15} aria-hidden />
         </span>
-        <strong className="feed-card-title">{heading}</strong>
+        <strong className="feed-card-title">
+          {detailHref ? (
+            <Link className="feed-card-title-link" href={detailHref}>
+              {heading}
+            </Link>
+          ) : (
+            heading
+          )}
+        </strong>
         <span className={`feed-status-pill tone-${status.tone}`}>
           <StatusIcon size={11} aria-hidden />
           {status.label}
@@ -367,7 +423,15 @@ function ChipGroup({ label, codes, variant }: { label: string; codes: string[]; 
  * single quiet "例行巡检" card that NAMES each show it checked (rather than a
  * "其余 N 部" count), with the current state of each.
  */
-function RoutineCard({ items, time }: { items: NotificationEvent[]; time: string }) {
+function RoutineCard({
+  items,
+  time,
+  hrefById,
+}: {
+  items: NotificationEvent[];
+  time: string;
+  hrefById: Record<string, string | null>;
+}) {
   return (
     <article className="feed-card routine-card">
       <div className="feed-card-head">
@@ -392,10 +456,20 @@ function RoutineCard({ items, time }: { items: NotificationEvent[]; time: string
               : report.titleName
             : item.title;
           const line = report?.lines[0] ?? item.body;
+          const href = hrefById[item.id] ?? null;
           return (
             <li className="routine-item" key={item.id}>
-              <span className="routine-name">{heading}</span>
-              {line ? <span className="routine-line">{line}</span> : null}
+              {href ? (
+                <Link className="routine-item-link" href={href}>
+                  <span className="routine-name">{heading}</span>
+                  {line ? <span className="routine-line">{line}</span> : null}
+                </Link>
+              ) : (
+                <>
+                  <span className="routine-name">{heading}</span>
+                  {line ? <span className="routine-line">{line}</span> : null}
+                </>
+              )}
             </li>
           );
         })}
@@ -433,6 +507,9 @@ function buildDays(notifications: NotificationEvent[]): DayGroup[] {
     dayMap.set(key, list);
   }
 
+  const today = dateKey(new Date().toISOString());
+  const yesterday = dateKey(new Date(Date.now() - 86_400_000).toISOString());
+
   return [...dayMap.entries()].map(([key, items]) => {
     const routineRaw = items.filter((item) => item.kind === "already_current");
     const eventsRaw = items.filter((item) => item.kind !== "already_current");
@@ -466,7 +543,7 @@ function buildDays(notifications: NotificationEvent[]): DayGroup[] {
     blocks.sort((a, b) => compareDesc(a.time, b.time));
     return {
       dateKey: key,
-      dayLabel: dayLabel(key),
+      dayLabel: dayLabel(key, today, yesterday),
       summary: daySummary(blocks),
       blocks,
     };
@@ -485,13 +562,18 @@ function compareDesc(a: string, b: string): number {
   return a < b ? 1 : a > b ? -1 : 0;
 }
 
+const DATE_KEY_FORMATTER = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai" });
+const TIME_LABEL_FORMATTER = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
 function dateKey(iso: string): string {
-  return new Date(iso).toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+  return DATE_KEY_FORMATTER.format(new Date(iso));
 }
 
-function dayLabel(key: string): string {
-  const today = dateKey(new Date().toISOString());
-  const yesterday = dateKey(new Date(Date.now() - 86_400_000).toISOString());
+function dayLabel(key: string, today: string, yesterday: string): string {
   if (key === today) return "今天";
   if (key === yesterday) return "昨天";
   const [year, month, day] = key.split("-");
@@ -500,11 +582,7 @@ function dayLabel(key: string): string {
 }
 
 function timeLabel(iso: string): string {
-  return new Date(iso).toLocaleTimeString("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  return TIME_LABEL_FORMATTER.format(new Date(iso));
 }
 
 function daySummary(blocks: Block[]): string {

@@ -1,7 +1,7 @@
 import type { LanguageModel } from "ai";
 import type { QueueClaimOptions, TrackedSeasonState, WorkflowRepository } from "./repository.js";
 import { claimNextQueuedRun } from "./repository.js";
-import type { AuditEvent, EpisodeState, TrackedSeason } from "./domain.js";
+import type { AuditEvent, EpisodeCopy, EpisodeState, TrackedSeason } from "./domain.js";
 import { syncSeasonAgainstMetadata } from "./season-sync.js";
 import type { AcquisitionDriveContext, ResourceProvider, StorageExecutor } from "./ports.js";
 import type { JevJudge } from "./jev-judge.js";
@@ -224,6 +224,8 @@ export async function runQueuedReplaceRequest(
   /** A TV message this run carries names no (in-scope) episode: its episodes are read
    *  from the words, so the reply says whether any came out (see UserMessageReply.unidentified). */
   let untaggedTvMessage = false;
+  let resolvedDeps: Awaited<ReturnType<typeof resolveWorkerDeps>> | undefined;
+  let trackedSeasonIds: string[] = [claimed.season.id];
   // The config of the model this run ENDED UP using (per-account resolver may
   // override the base) — captured for the failure handler's free-tier copy.
   let resolvedLlmConfig: { baseURL?: string; modelId?: string } | undefined;
@@ -233,6 +235,7 @@ export async function runQueuedReplaceRequest(
     if (!states.some((s) => s.season.id === claimed.season.id)) {
       throw new Error(`REPLACE_REQUEST_NOT_TRACKED: ${work.titleKey} is no longer tracked on this drive`);
     }
+    trackedSeasonIds = states.map((s) => s.season.id);
     const lockState = states.find((s) => s.season.id === claimed.season.id)!;
     const movie = claimed.title.type === "movie";
     // A film obtained before the run: its old file is in the library, so it stays
@@ -355,6 +358,7 @@ export async function runQueuedReplaceRequest(
       routineIfNothingReplaced: messages.length === 0,
     };
     const deps = await resolveWorkerDeps(input.resolveAccountContext, claimed.accountId, claimed.connectedStorageId, input);
+    resolvedDeps = deps;
     resolvedLlmConfig = deps.llmConfig;
     const common = {
       resourceProvider: deps.resourceProvider,
@@ -490,6 +494,16 @@ export async function runQueuedReplaceRequest(
         return { status: "ran", workflowRunId: runId, workflowStatus };
       }
     }
+    // 换片源确认成功后，自动将对应集/电影被拒的旧文件安全移入网盘回收站并从 episode_copies 解绑
+    const remainingOldFiles = await recycleReplacedOldFiles({
+      repository,
+      deps: resolvedDeps,
+      claimed,
+      trackedSeasonIds,
+      results,
+      replacement,
+      runId,
+    });
     if (messages.length > 0) {
       const reply: UserMessageReply = {
         results: results.map((r): ReplacementResult => ({
@@ -501,7 +515,7 @@ export async function runQueuedReplaceRequest(
           ...(r.outcome === "replaced" && r.driveLabel !== undefined ? { driveLabel: r.driveLabel } : {}),
           note: r.note,
         })),
-        oldFiles: replacement?.oldFiles ?? [],
+        oldFiles: remainingOldFiles,
         runId,
         ...(replacement?.rejectedPersistFailed ? { rejectedNotSaved: true } : {}),
         // No episode came out of a TV message without tags: none was worked out from its
@@ -660,4 +674,144 @@ function optionalDeps(deps: Awaited<ReturnType<typeof resolveWorkerDeps>>): {
     ...(deps.titleResearch === undefined ? {} : { titleResearch: deps.titleResearch }),
     ...(deps.drives === undefined ? {} : { drives: deps.drives }),
   };
+}
+
+/** 换片源确认成功后，自动将被用户拒掉的旧文件移入网盘回收站并从 episode_copies 中解绑。
+ *  护栏：仅处理本次 outcome === "replaced" 的剧集/电影；任何失败仅记日志，不影响已完成的换源。 */
+async function recycleReplacedOldFiles(input: {
+  repository: WorkflowRepository;
+  deps: Awaited<ReturnType<typeof resolveWorkerDeps>> | undefined;
+  claimed: { connectedStorageId?: string | null; season: { storageDirectoryId?: string | null } };
+  trackedSeasonIds: string[];
+  results: Array<{ episode: string; outcome: "replaced" | "not_found" }>;
+  replacement: RunAcquisitionV2Result["replacement"];
+  runId: string;
+}): Promise<string[]> {
+  const originalOldFiles = input.replacement?.oldFiles ?? [];
+  const entries = input.replacement?.rejectedFileEntries ?? [];
+  if (!input.deps || entries.length === 0) return originalOldFiles;
+
+  const replacedEpisodes = new Set(
+    input.results.filter((r) => r.outcome === "replaced").map((r) => r.episode),
+  );
+  if (replacedEpisodes.size === 0) return originalOldFiles;
+
+  const defaultStorageId = input.claimed.connectedStorageId ?? "";
+  const grouped = new Map<string, Array<{ rawFileId: string; path: string }>>();
+  for (const entry of entries) {
+    if (!replacedEpisodes.has(entry.episode)) continue;
+    const sep = entry.fileId.indexOf("::");
+    const storageId = sep > 0 ? entry.fileId.slice(0, sep) : defaultStorageId;
+    const rawFileId = sep > 0 ? entry.fileId.slice(sep + 2) : entry.fileId;
+    if (!rawFileId) continue;
+    const list = grouped.get(storageId) ?? [];
+    if (!list.some((x) => x.rawFileId === rawFileId)) {
+      list.push({ rawFileId, path: entry.path });
+    }
+    grouped.set(storageId, list);
+  }
+  if (grouped.size === 0) return originalOldFiles;
+
+  const executorByStorageId = new Map<string, StorageExecutor>();
+  if (defaultStorageId) executorByStorageId.set(defaultStorageId, input.deps.storage);
+  for (const d of input.deps.drives ?? []) {
+    executorByStorageId.set(d.storageId, d.storage);
+  }
+
+  const recycledIdsByStorage = new Map<string, Set<string>>();
+  const recycledPaths = new Set<string>();
+  const fallbackDirId = input.claimed.season.storageDirectoryId ?? "";
+
+  for (const [storageId, items] of grouped) {
+    const executor = executorByStorageId.get(storageId) ?? (!storageId ? input.deps.storage : undefined);
+    if (!executor) {
+      console.log(`[user-message] run ${input.runId} skip auto-recycle: no executor for storage ${storageId}`);
+      continue;
+    }
+    try {
+      const res = await executor.deleteFiles({
+        directoryId: fallbackDirId,
+        fileIds: items.map((x) => x.rawFileId),
+      });
+      const deletedSet = new Set(res.deleted.length > 0 ? res.deleted : items.map((x) => x.rawFileId));
+      const storageRecycled = recycledIdsByStorage.get(storageId) ?? new Set<string>();
+      for (const item of items) {
+        if (deletedSet.has(item.rawFileId)) {
+          storageRecycled.add(item.rawFileId);
+          recycledPaths.add(item.path);
+        }
+      }
+      if (storageRecycled.size > 0) {
+        recycledIdsByStorage.set(storageId, storageRecycled);
+      }
+      console.log(
+        `[user-message] run ${input.runId} auto-recycled ${storageRecycled.size}/${items.length} old file(s) on ${storageId || "primary"}`,
+      );
+    } catch (error) {
+      console.error(
+        `[user-message] run ${input.runId} auto-recycle failed on ${storageId || "primary"}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  if (recycledIdsByStorage.size > 0 && (input.repository.listEpisodeCopiesForSeasons || input.repository.listEpisodeCopies)) {
+    const updatedCopies: EpisodeCopy[] = [];
+    const nowIso = new Date().toISOString();
+    const allCopies: EpisodeCopy[] = [];
+    if (input.repository.listEpisodeCopiesForSeasons) {
+      try {
+        allCopies.push(...(await input.repository.listEpisodeCopiesForSeasons(input.trackedSeasonIds)));
+      } catch (error) {
+        console.error(
+          `[user-message] run ${input.runId} episode_copies batch fetch failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    } else if (input.repository.listEpisodeCopies) {
+      const perSeason = await Promise.all(
+        input.trackedSeasonIds.map(async (seasonId) => {
+          try {
+            return await input.repository.listEpisodeCopies!(seasonId);
+          } catch (error) {
+            console.error(
+              `[user-message] run ${input.runId} episode_copies prune failed for ${seasonId}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+            return [] as EpisodeCopy[];
+          }
+        }),
+      );
+      for (const batch of perSeason) allCopies.push(...batch);
+    }
+    for (const copy of allCopies) {
+      const recycled = recycledIdsByStorage.get(copy.storageId);
+      if (!recycled || recycled.size === 0) continue;
+      const hitIds = copy.fileIds.filter((fid) => recycled.has(fid));
+      if (hitIds.length === 0) continue;
+      const remaining = copy.fileIds.filter((fid) => !recycled.has(fid));
+      if (remaining.length > 0) {
+        updatedCopies.push({ ...copy, fileIds: remaining });
+      } else if (input.repository.markEpisodeCopyFileMissing) {
+        // 跨盘换源（例如从夸克换到 115）：旧盘副本的 fileIds 已清空，标记 missing_on_drive 消除幽灵条目
+        for (const fid of hitIds) {
+          await input.repository.markEpisodeCopyFileMissing({
+            trackedSeasonId: copy.trackedSeasonId,
+            episodeCode: copy.episodeCode,
+            storageId: copy.storageId,
+            fileId: fid,
+            verifiedAt: nowIso,
+          });
+        }
+      }
+    }
+    if (updatedCopies.length > 0 && input.repository.upsertEpisodeCopies) {
+      try {
+        await input.repository.upsertEpisodeCopies(updatedCopies);
+      } catch (error) {
+        console.error(
+          `[user-message] run ${input.runId} episode_copies upsert after recycle failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+  }
+
+  return originalOldFiles.filter((p) => !recycledPaths.has(p));
 }

@@ -7,6 +7,7 @@ import {
   createVirtualEmbyPlaybackToken,
   ensureVirtualEmbyToken,
   formatByteSize,
+  globalNavHref,
   isMovieUnreleased,
   isVirtualEmbyEnabled,
   type EpisodeDisplayState,
@@ -18,6 +19,9 @@ import { DirectPlayButton } from "../../../components/direct-play-button";
 import { GitHubNameplate } from "../../../components/github-nameplate";
 import { BackLink } from "../../../components/back-link";
 import { MovieSynopsis } from "../../../components/movie-synopsis";
+import { TitleCreditsSection } from "../../../components/title-credits";
+import { PosterImage } from "../../../components/poster-image";
+import { TitleFeedbackButton } from "../../../components/title-feedback-control";
 import { RequestTrackButton } from "../../../components/request-track-button";
 import { SeasonDetails } from "../../../components/season-details";
 import { SwapBadgeLive, SwapEpisodeCell, SwapKeepProvider } from "../../../components/swap-keep";
@@ -26,6 +30,7 @@ import {
   RequestSeasonButton,
 } from "../../../components/title-action-buttons";
 import { UntrackButton } from "../../../components/untrack-button";
+import { CleanupOldFilesButton } from "../../../components/cleanup-old-files-button";
 import { AgentMemoryNotes } from "../../../components/agent-memory-panel";
 import { LocalSubtitlesPanel } from "../../../components/local-subtitles-panel";
 import { UserMessageThread } from "../../../components/user-message-thread";
@@ -96,7 +101,7 @@ function ShowShell({
   activeStorageId,
   children,
 }: {
-  active: "search" | "library" | "none";
+  active: "search" | "library" | "notifications" | "none";
   basePath?: string;
   activeStorageId?: string | undefined;
   children: ReactNode;
@@ -122,7 +127,14 @@ async function ShowContent({
   // previous list state (history.back preserves the search query).
   const params0 = (await searchParams) ?? {};
   const fromParam = params0["from"];
-  const from = fromParam === "library" ? "library" : fromParam === "search" ? "search" : null;
+  const from =
+    fromParam === "library"
+      ? "library"
+      : fromParam === "search"
+        ? "search"
+        : fromParam === "notifications"
+          ? "notifications"
+          : null;
   // The title page is a global route (/show/<id>); it must resolve against the
   // drive the user came FROM (?w), NOT the primary drive — otherwise a non-primary
   // title isn't found in the (wrong) scope and falls back to a TMDB lookup of the
@@ -157,9 +169,20 @@ async function ShowContent({
     }
   }
 
-  const backLabel = from === "search" ? "搜索" : from === "library" ? "媒体库" : "返回";
+  const backLabel =
+    from === "search"
+      ? "搜索"
+      : from === "library"
+        ? "媒体库"
+        : from === "notifications"
+          ? "通知"
+          : "返回";
   const backHref =
-    from === "library" ? `${workspace.basePath}?tab=library` : `${workspace.basePath}?tab=search`;
+    from === "library"
+      ? `${workspace.basePath}?tab=library`
+      : from === "notifications"
+        ? globalNavHref("/notifications", workspace.activeStorageId)
+        : `${workspace.basePath}?tab=search`;
 
   return (
     <ShowShell
@@ -240,10 +263,11 @@ function TvHub({
       <header className="hub-header">
         <div className="hub-poster">
           {tvPosterSrc ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
+            <PosterImage
               src={tvPosterSrc}
               alt={`${view.title} 海报`}
+              loading="eager"
+              fallback={<span className="poster-fallback">{view.title.slice(0, 4)}</span>}
             />
           ) : (
             <span className="poster-fallback">{view.title.slice(0, 4)}</span>
@@ -272,6 +296,15 @@ function TvHub({
               : ""}
           </p>
           <div className="hub-actions">
+            <TitleFeedbackButton
+              tmdbId={view.tmdbId}
+              mediaType="tv"
+              category={view.mediaType === "anime" ? "anime" : "tv"}
+              title={view.title}
+              year={view.year}
+              posterPath={view.posterPath}
+              initialRating={view.feedbackRating ?? null}
+            />
             {/* Single-season titles get their button on the season row. */}
             {view.untrackedSeasonNumbers.length > 0 && view.seasons.length > 1 ? (
               <RequestRemainingButton
@@ -293,7 +326,10 @@ function TvHub({
               />
             ) : null}
             {view.aggregate !== "untracked" ? (
-              <UntrackButton tmdbId={view.tmdbId} storageId={storageId} mediaKind="tv" basePath={basePath} />
+              <>
+                <CleanupOldFilesButton tmdbId={view.tmdbId} mediaKind="tv" disabled={view.acquiring} />
+                <UntrackButton tmdbId={view.tmdbId} storageId={storageId} mediaKind="tv" basePath={basePath} />
+              </>
             ) : null}
           </div>
         </div>
@@ -302,6 +338,7 @@ function TvHub({
 
       <div className="hub-body">
         {view.overview ? <MovieSynopsis overview={view.overview} /> : null}
+        <TitleCreditsSection credits={view.credits} />
       </div>
 
       <section className="hub-seasons" aria-label="季列表">
@@ -414,8 +451,12 @@ function MovieHub({
           <header className="hub-header">
             <div className="hub-poster">
               {moviePosterSrc ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img src={moviePosterSrc} alt={`${view.title} 海报`} />
+                <PosterImage
+                  src={moviePosterSrc}
+                  alt={`${view.title} 海报`}
+                  loading="eager"
+                  fallback={<span className="poster-fallback">{view.title.slice(0, 4)}</span>}
+                />
               ) : (
                 <span className="poster-fallback">{view.title.slice(0, 4)}</span>
               )}
@@ -440,6 +481,15 @@ function MovieHub({
               </h1>
               <p className="hub-attributes">电影</p>
               <div className="hub-actions">
+                <TitleFeedbackButton
+                  tmdbId={view.tmdbId}
+                  mediaType="movie"
+                  category="movie"
+                  title={view.title}
+                  year={view.year}
+                  posterPath={view.posterPath}
+                  initialRating={view.feedbackRating ?? null}
+                />
                 {view.embyItemId && virtualEmbyAuth ? (
                   <DirectPlayButton
                     embyItemId={view.embyItemId}
@@ -466,7 +516,12 @@ function MovieHub({
                   </Link>
                 ) : null}
                 {view.state !== "untracked" ? (
-                  <UntrackButton tmdbId={view.tmdbId} storageId={storageId} mediaKind="movie" basePath={basePath} />
+                  <>
+                    {view.obtained ? (
+                      <CleanupOldFilesButton tmdbId={view.tmdbId} mediaKind="movie" disabled={view.acquiring} />
+                    ) : null}
+                    <UntrackButton tmdbId={view.tmdbId} storageId={storageId} mediaKind="movie" basePath={basePath} />
+                  </>
                 ) : null}
               </div>
               {view.state === "missing" ? (
@@ -477,6 +532,7 @@ function MovieHub({
         </div>
         <div className="hub-body">
           {view.overview ? <MovieSynopsis overview={view.overview} /> : null}
+          <TitleCreditsSection credits={view.credits} />
           {chips.length > 0 ? (
             <div className="movie-meta-chips">
               {chips.map((chip) => (
